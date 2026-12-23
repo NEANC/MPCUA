@@ -199,6 +199,15 @@ fn remote_tag(tag: &str) -> Result<String> {
     Ok(tag.to_owned())
 }
 
+/// 双源都失败时保留镜像原因、业务码及最后一次 GitHub 请求的 HTTP 状态和等待时间。
+fn fallback_error(mut error: Error, warnings: &[Error]) -> Error {
+    if let Some(mirror) = warnings.last() {
+        error.business_code = mirror.business_code;
+        error.message = format!("{mirror}。回退失败，{error}");
+    }
+    error
+}
+
 pub struct Provider {
     client: Client,
     github: String,
@@ -234,6 +243,7 @@ impl Provider {
             }
         }
         self.github_latest(p, channel)
+            .map_err(|e| fallback_error(e, warnings))
     }
 
     /// 用户决定安装后才授权。已选版本不可变，包验证错误不触发回退。
@@ -266,11 +276,7 @@ impl Provider {
         } else if source == Source::Mirrorchyan {
             return Err(Error::new(11, "下载镜像整包需要 CDK"));
         }
-        let tag = if r.tag.starts_with(['v', 'V']) {
-            r.tag
-        } else {
-            format!("v{}", r.tag)
-        };
-        self.by_tag(p, &tag)
+        self.by_tag(p, &r.tag)
+            .map_err(|e| fallback_error(e, warnings))
     }
 }

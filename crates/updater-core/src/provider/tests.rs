@@ -145,6 +145,7 @@ fn mirror_fallback() {
         ),
         (403, "", json!({"code":7003,"msg":"private"})),
         (404, "", json!({"message":"sensitive"})),
+        (404, "", json!({"message":"sensitive"})),
     ]);
     let mut warnings = vec![];
     let rel = provider
@@ -164,6 +165,8 @@ fn mirror_fallback() {
         .err()
         .unwrap();
     assert_eq!(err.http_status, Some(404));
+    assert_eq!(err.business_code, Some(7003));
+    assert!(err.message.contains("7003") && err.message.contains("404"));
     assert_eq!(warnings[0].business_code, Some(7003));
     assert!(!format!("{warnings:?} {err:?}").contains("private"));
     let calls = sent.lock().unwrap();
@@ -173,7 +176,26 @@ fn mirror_fallback() {
             && calls[0].contains("arch=amd64")
     );
     assert!(calls[1].contains("cdk=private"));
-    assert!(calls[2].contains("/tags/v2.0 "));
+    assert!(calls[2].contains("/tags/2.0 "));
+    assert!(calls[3].contains("/tags/v2.0 "));
+}
+
+/// 镜像提供无前缀标签时，优先使用 GitHub 上的原标签，不查询最新版本。
+#[test]
+fn original_mirror_tag() {
+    let (provider, sent) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":"2.0"}})),
+        (200, "", json!({"tag_name":"2.0"})),
+    ]);
+    let mut w = vec![];
+    let r = provider
+        .check(&demo(), Source::Auto, Channel::Stable, &mut w)
+        .unwrap();
+    let github = provider
+        .resolve(&demo(), r, Source::Auto, Channel::Stable, "", &mut w)
+        .unwrap();
+    assert_eq!(github.tag, "2.0");
+    assert!(sent.lock().unwrap()[1].contains("/tags/2.0 "));
 }
 
 /// 普通拒绝和限流要区分，限流等待提示不可丢失。
