@@ -17,5 +17,4 @@ self-replace = "1"
 chrono.workspace = true
 fs2 = "0.4"
 
-[dev-dependencies]
 tempfile.workspace = true
