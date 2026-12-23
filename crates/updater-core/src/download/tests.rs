@@ -1,4 +1,52 @@
 use super::*;
+
+/// 发布页连接失败后，原资产 API 以二进制请求响应，分段仍验证偏移。
+#[test]
+fn github_asset_api() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for i in 0..3 {
+            let (mut c, _) = listener.accept().unwrap();
+            let request = std::io::BufReader::new(&c)
+                .lines()
+                .map_while(std::result::Result::ok)
+                .take_while(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_ascii_lowercase();
+            if i == 0 {
+                assert!(request.starts_with("get /browser "));
+                continue;
+            }
+            assert!(request.starts_with("get /api "));
+            assert!(request.contains("accept: application/octet-stream"));
+            let n = i - 1;
+            assert!(request.contains(&format!("range: bytes={n}-{n}")));
+            write!(c,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {n}-{n}/2\r\nConnection: close\r\nContent-Length: 1\r\n\r\n{i}").unwrap();
+        }
+    });
+    let d = tempfile::tempdir().unwrap();
+    let asset = Asset {
+        name: "test.zip".into(),
+        size: Some(2),
+        sha256: None,
+        url: format!("http://{addr}/browser"),
+        api_url: Some(format!("http://{addr}/api")),
+    };
+    let path = d.path().join("file");
+    let c = client(
+        &Settings {
+            proxy: Some(String::new()),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    transfer(&c, &asset, 2, &path, &|_| {}).unwrap();
+    server.join().unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"12");
+}
 use std::{io::BufRead, net::TcpListener, sync::Mutex};
 
 /// 模拟 Range 请求与镜像单连接，检查实际输出数据和摘要错误。
@@ -46,8 +94,13 @@ fn transfer_modes() {
         let read = Mutex::new(0);
         transfer(
             &client,
-            &url,
-            Some(8),
+            &Asset {
+                name: "test.zip".into(),
+                size: Some(8),
+                sha256: None,
+                url,
+                api_url: None,
+            },
             if single { 1 } else { 2 },
             &path,
             &|bytes| *read.lock().unwrap() += bytes,

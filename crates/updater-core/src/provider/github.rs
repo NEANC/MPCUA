@@ -130,7 +130,7 @@ fn checksum(body: &str, name: &str) -> Option<String> {
 }
 
 /// 解析一条 GitHub 发布记录。缺摘要的版本仍可查看。
-fn release(value: &Value) -> Result<Release> {
+fn release(value: &Value, repo: &str) -> Result<Release> {
     if value["draft"] == true {
         return Err(Error::new(4, "指定版本为草稿"));
     }
@@ -152,6 +152,9 @@ fn release(value: &Value) -> Result<Release> {
             size: a["size"].as_u64(),
             sha256: hash,
             url: url.to_owned(),
+            api_url: a["id"]
+                .as_u64()
+                .map(|id| format!("https://api.github.com/repos/{repo}/releases/assets/{id}")),
         });
     }
     Ok(Release {
@@ -206,13 +209,16 @@ impl Provider {
         let rows = value
             .as_array()
             .ok_or_else(|| Error::new(4, "GitHub API HTTP 200，发布列表格式错误"))?;
-        Ok(rows.iter().filter_map(|row| release(row).ok()).collect())
+        Ok(rows
+            .iter()
+            .filter_map(|row| release(row, &p.repo).ok())
+            .collect())
     }
 
     /// 稳定频道沿用 GitHub latest，预发布频道按版本优先级选择。
     pub(super) fn github_latest(&self, p: &Project, channel: Channel) -> Result<Release> {
         if channel == Channel::Stable {
-            let r = release(&self.github_get(p, "/latest")?)?;
+            let r = release(&self.github_get(p, "/latest")?, &p.repo)?;
             if r.allowed(channel) {
                 return Ok(r);
             }
@@ -237,7 +243,7 @@ impl Provider {
             }
             result => result?,
         };
-        let r = release(&row)?;
+        let r = release(&row, &p.repo)?;
         if version::parse(&r.tag)? != expected {
             return Err(Error::new(7, "GitHub 返回的版本与指定标签不符"));
         }

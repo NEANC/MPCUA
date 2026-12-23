@@ -116,6 +116,7 @@ impl Provider {
                 size,
                 sha256: hash,
                 url: url.to_owned(),
+                api_url: None,
             });
         }
         Ok(r)

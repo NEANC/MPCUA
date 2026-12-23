@@ -66,6 +66,8 @@ pub struct Asset {
     pub sha256: Option<String>,
     #[serde(skip)]
     pub(crate) url: String,
+    #[serde(skip)]
+    pub(crate) api_url: Option<String>,
 }
 
 impl std::fmt::Debug for Asset {

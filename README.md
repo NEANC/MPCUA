@@ -26,7 +26,7 @@ MaaFramework / MaaPiCli 项目的 Windows x86_64 外部更新器。Rust 单文�
 - 标准项目使用 PI 的 `github` 仓库。项目 ID 为 `m9a`、仓库为 `MAA1999/M9A` 或 `MAA1999/m9a-cli` 且入口为 `M9A.exe` 时，使用 [M9A PiCLI 发行仓库](https://github.com/MAA1999/m9a-cli/releases)。[主项目的镜像发布流程](https://github.com/MAA1999/M9A/blob/main/.github/workflows/mirrorchyan.yml) 尚未确认独立 PiCLI 资源，禁用该项目的镜像。
 - 默认 `stable`。选 `beta` 可使用正式版、Beta 和 RC，`alpha` 接受全部可识别预发布。普通检查不会自动降级。`--tag`、`--asset` 只使用 GitHub，和显式 `--source mirrorchyan` 互斥。多个候选包须手动选择或通过完整文件名指定。
 - 只安装 Windows x64 整包 ZIP。包根目录应包含项目声明和对应客户端。GitHub 优先采用资产的 `digest`，缺失时查找发布说明同一行精确对应文件名的 SHA-256。缺少有效摘要可查看，禁止安装。安装前核对摘要、路径、项目 ID、目标版本、客户端与 PE 架构。
-- GitHub 默认使用 4 个下载线程，可设置 `-t 1` 至 `-t 32`。服务器不支持分段时使用完整响应。默认跟随系统环境，`--proxy http://127.0.0.1:7890` 可手动指定代理，地址中不能携带凭据。`--no-proxy` 直连。
+- GitHub 默认使用 4 个下载线程，可设置 `-t 1` 至 `-t 32`。服务器不支持分段时使用完整响应。发布页连接失败时通过 [GitHub 资产接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 请求同一资产，继续核对原 SHA-256。默认跟随系统环境，`--proxy http://127.0.0.1:7890` 可手动指定代理，地址中不能携带凭据。`--no-proxy` 直连。
 
 ## MirrorChyan 与 GitHub
 

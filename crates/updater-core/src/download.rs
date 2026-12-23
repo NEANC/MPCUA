@@ -20,19 +20,34 @@ use std::{
 /// 输出增量字节数，固定长度响应不允许截断或超出预期。
 fn part(
     client: &Client,
+    asset: &Asset,
     url: &str,
     path: &Path,
     range: Option<(u64, u64, u64)>,
-    size: Option<u64>,
     notify: &(impl Fn(u64) + Sync),
-) -> Result<bool> {
-    let mut request = client.get(url);
-    if let Some((start, end, _)) = range {
-        request = request.header(RANGE, format!("bytes={start}-{end}"))
-    }
+) -> Result<Option<reqwest::Url>> {
+    let send = |address: &str| {
+        let mut request = client
+            .get(address)
+            .header(reqwest::header::ACCEPT, "application/octet-stream");
+        if let Some((start, end, _)) = range {
+            request = request.header(RANGE, format!("bytes={start}-{end}"))
+        }
+        request.send()
+    };
     let network = || Error::new(6, "下载连接中断或超时");
     let disk = || Error::new(6, "写入下载缓存失败，请检查磁盘空间");
-    let mut response = request.send().map_err(|_| network())?;
+    // 发布页无法连接时只尝试同一 GitHub 资产 ID，不重新选包或申请镜像授权。
+    let mut response = match send(url) {
+        Err(_)
+            if url == asset.url
+                && let Some(api) = &asset.api_url =>
+        {
+            send(api)
+        }
+        result => result,
+    }
+    .map_err(|_| network())?;
     let (start, limit, partial) = match (response.status().as_u16(), range) {
         (206, Some((a, b, n)))
             if response
@@ -43,7 +58,7 @@ fn part(
         {
             (a, Some(b - a + 1), true)
         }
-        (200, None | Some((0, _, _))) => (0, size.or(response.content_length()), false),
+        (200, None | Some((0, _, _))) => (0, asset.size.or(response.content_length()), false),
         (status, _) => {
             let mut e = Error::new(6, format!("下载响应异常，HTTP {status}"));
             e.http_status = Some(status);
@@ -72,28 +87,36 @@ fn part(
     if limit.is_some_and(|n| n != received) {
         return Err(Error::new(7, "下载文件长度不符"));
     }
-    Ok(partial)
+    Ok(partial.then(|| response.url().clone()))
 }
 
 /// 首段同时探测 Range 支持。服务器返回全量 200 时复用该响应。
 fn transfer(
     client: &Client,
-    url: &str,
-    size: Option<u64>,
+    asset: &Asset,
     threads: u8,
     path: &Path,
     notify: &(impl Fn(u64) + Sync),
 ) -> Result<()> {
     File::create_new(path).map_err(|_| Error::new(6, "无法创建下载缓存"))?;
     let workers = u64::from(threads.clamp(1, 32));
-    if let Some(n) = size.filter(|n| workers > 1 && *n >= workers) {
+    if let Some(n) = asset.size.filter(|n| workers > 1 && *n >= workers) {
         let width = n.div_ceil(workers);
-        if part(client, url, path, Some((0, width - 1, n)), size, notify)? {
+        if let Some(resolved) = part(
+            client,
+            asset,
+            &asset.url,
+            path,
+            Some((0, width - 1, n)),
+            notify,
+        )? {
+            let url = resolved.as_str();
             thread::scope(|scope| {
                 let mut handles = vec![];
                 for i in 1..n.div_ceil(width) {
                     let range = Some((i * width, (i * width).saturating_add(width).min(n) - 1, n));
-                    handles.push(scope.spawn(move || part(client, url, path, range, size, notify)));
+                    handles
+                        .push(scope.spawn(move || part(client, asset, url, path, range, notify)));
                 }
                 for h in handles {
                     h.join().map_err(|_| Error::new(6, "下载线程意外退出"))??;
@@ -102,7 +125,7 @@ fn transfer(
             })?;
         }
     } else {
-        part(client, url, path, None, size, notify)?;
+        part(client, asset, &asset.url, path, None, notify)?;
     }
     Ok(())
 }
@@ -138,12 +161,5 @@ pub fn fetch(
     } else {
         1
     };
-    transfer(
-        &client(settings, true)?,
-        &asset.url,
-        asset.size,
-        workers,
-        path,
-        notify,
-    )
+    transfer(&client(settings, true)?, asset, workers, path, notify)
 }
