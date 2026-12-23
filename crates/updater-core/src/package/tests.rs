@@ -29,10 +29,12 @@ fn windows_paths() {
         ".maa-updater/backup/a",
         "./f",
         "PROGRA~1/b",
+        "data/CONFIG~1.JSO",
     ] {
         assert!(safe_path(name).is_err(), "{name}");
     }
     assert!(safe_path("资源 中文/test.json").is_ok());
+    assert!(safe_path("resource/base/image/Limbo/LimboAwards1~4.png").is_ok());
 }
 
 /// 构造完整 ZIP，验证架构、项目、版本和重复文件名都受到约束。
