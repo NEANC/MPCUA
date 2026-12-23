@@ -1,0 +1,189 @@
+use crate::{Error, Result, clean};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Deserialize)]
+struct Pi {
+    interface_version: u32,
+    name: String,
+    version: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    github: String,
+    mirrorchyan_rid: Option<String>,
+    mirrorchyan_multiplatform: Option<bool>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Project {
+    pub root: PathBuf,
+    pub interface_version: u32,
+    pub project: String,
+    pub label: String,
+    pub current_version: String,
+    pub declared_repo: String,
+    pub repo: String,
+    pub entry: Option<&'static str>,
+    pub adapted: bool,
+    pub rid: Option<String>,
+    pub multiplatform: Option<bool>,
+    pub mirror_enabled: bool,
+}
+
+/// 只接受 GitHub 仓库定位符，不能通过 PI 指定 API 主机或凭据。
+fn repository(value: &str) -> String {
+    let s = value.trim().trim_end_matches('/');
+    let s = s.strip_prefix("https://github.com/").unwrap_or(s);
+    let s = s.strip_suffix(".git").unwrap_or(s);
+    let parts: Vec<_> = s.split('/').collect();
+    if parts.len() != 2
+        || parts.iter().any(|p| {
+            matches!(*p, "" | "." | "..")
+                || !p
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+        })
+    {
+        return String::new();
+    }
+    s.to_owned()
+}
+
+/// 不跟随 Windows 联接点或其他重解析点。
+pub fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
+impl Project {
+    /// 仅检查本地元数据及入口，永不加载项目 DLL 或启动客户端。
+    pub fn load(root: &Path) -> Result<Self> {
+        let dir = root
+            .canonicalize()
+            .map_err(|_| Error::new(3, "项目目录不存在或无法访问"))?;
+        let path = dir.join("interface.json");
+        let meta = fs::symlink_metadata(&path).map_err(|_| {
+            Error::new(
+                3,
+                "找不到同目录的 interface.json，请使用 --project 指定项目目录",
+            )
+        })?;
+        if linked(&meta) || !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+            return Err(Error::new(3, "无效的项目声明文件"));
+        }
+        let text =
+            fs::read_to_string(path).map_err(|_| Error::new(3, "无法读取 interface.json"))?;
+        let pi: Pi = jsonc_parser::parse_to_serde_value(
+            text.trim_start_matches('\u{feff}'),
+            &Default::default(),
+        )
+        .map_err(|_| {
+            Error::new(
+                3,
+                "interface.json 格式错误或缺少项目标识、版本、PI 协议版本",
+            )
+        })?;
+        if pi.interface_version != 2
+            || pi.name.trim().is_empty()
+            || pi.name.chars().any(char::is_control)
+        {
+            return Err(Error::new(3, "需要有效的 ProjectInterface V2 项目标识"));
+        }
+        let declared_repo = repository(&pi.github);
+        let exists = |name: &str| {
+            fs::symlink_metadata(dir.join(name))
+                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() > 0)
+        };
+        let m9a = pi.name.eq_ignore_ascii_case("m9a");
+        let adapted =
+            m9a && matches!(
+                declared_repo.to_ascii_lowercase().as_str(),
+                "maa1999/m9a" | "maa1999/m9a-cli"
+            ) && exists("M9A.exe");
+        let conflict = ["MXU.exe", "MFAA.exe", "MFAAvalonia.exe", "MFA.exe"]
+            .iter()
+            .any(|p| exists(p))
+            || (exists("MaaPiCli.exe") && exists("M9A.exe"));
+        let entry = if conflict {
+            None
+        } else if adapted {
+            Some("M9A.exe")
+        } else if !m9a && exists("MaaPiCli.exe") {
+            Some("MaaPiCli.exe")
+        } else {
+            None
+        };
+        let repo = if adapted {
+            "MAA1999/m9a-cli".to_owned()
+        } else {
+            declared_repo.clone()
+        };
+        let rid = pi.mirrorchyan_rid.filter(|v| {
+            !v.is_empty()
+                && v.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+                && v != "."
+                && v != ".."
+        });
+        let mirror_enabled = entry.is_some()
+            && !m9a
+            && rid.as_ref().is_some_and(|r| !r.eq_ignore_ascii_case("M9A"))
+            && pi.mirrorchyan_multiplatform.is_some();
+        let label = if pi.label.is_empty() || pi.label.starts_with('$') {
+            if adapted {
+                "M9A".to_owned()
+            } else {
+                pi.name.clone()
+            }
+        } else {
+            clean(&pi.label)
+        };
+        Ok(Self {
+            root: dir,
+            interface_version: pi.interface_version,
+            project: pi.name,
+            label,
+            current_version: clean(pi.version.trim()),
+            declared_repo,
+            repo,
+            entry,
+            adapted,
+            rid,
+            multiplatform: pi.mirrorchyan_multiplatform,
+            mirror_enabled,
+        })
+    }
+
+    /// 在授权、下载和安装前拒绝不明确的客户端。
+    pub fn require_entry(&self) -> Result<&'static str> {
+        self.entry
+            .ok_or_else(|| Error::new(3, "未识别唯一可信的 MaaPiCli 入口，禁止安装"))
+    }
+
+    /// 说明镜像不可用的具体原因。
+    pub fn mirror_status(&self) -> &'static str {
+        if self.mirror_enabled {
+            "可用"
+        } else if self.adapted
+            || self
+                .rid
+                .as_ref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("M9A"))
+        {
+            "尚未确认 PiCLI 对应资源，禁用 M9A 镜像"
+        } else {
+            "缺少有效的 PiCLI 入口、RID 或多平台声明"
+        }
+    }
+}
