@@ -203,19 +203,25 @@ impl Provider {
         unreachable!()
     }
 
-    /// 分页读取发布记录，排除草稿和无效版本。
-    pub fn versions(&self, p: &Project, page: u32) -> Result<Vec<Release>> {
-        let value = self.github_get(p, &format!("?per_page=30&page={page}"))?;
+    /// 按原始记录计数判断是否翻页，过滤草稿或无效标签不会提前截断结果。
+    fn github_page(&self, p: &Project, page: u32, limit: usize) -> Result<(Vec<Release>, bool)> {
+        let value = self.github_get(p, &format!("?per_page={limit}&page={page}"))?;
         let rows = value
             .as_array()
             .ok_or_else(|| Error::new(4, "GitHub API HTTP 200，发布列表格式错误"))?;
-        Ok(rows
+        let releases = rows
             .iter()
             .filter_map(|row| release(row, &p.repo).ok())
-            .collect())
+            .collect();
+        Ok((releases, rows.len() == limit))
     }
 
-    /// 稳定频道沿用 GitHub latest，预发布频道按版本优先级选择。
+    /// 手动浏览每页最多显示 30 条记录。
+    pub fn versions(&self, p: &Project, page: u32) -> Result<Vec<Release>> {
+        Ok(self.github_page(p, page, 30)?.0)
+    }
+
+    /// 正式频道优先使用 latest，预发布频道按版本优先级跨页比较。
     pub(super) fn github_latest(&self, p: &Project, channel: Channel) -> Result<Release> {
         if channel == Channel::Stable {
             let r = release(&self.github_get(p, "/latest")?, &p.repo)?;
@@ -223,15 +229,22 @@ impl Provider {
                 return Ok(r);
             }
         }
-        self.versions(p, 1)?
-            .into_iter()
-            .filter(|r| r.allowed(channel))
-            .max_by(|a, b| {
-                version::parse(&a.tag)
-                    .unwrap()
-                    .cmp_precedence(&version::parse(&b.tag).unwrap())
-            })
-            .ok_or_else(|| Error::new(4, "GitHub 发布列表中没有该频道的有效版本"))
+        let mut best: Option<Release> = None;
+        for page in 1.. {
+            let (releases, more) = self.github_page(p, page, 100)?;
+            for r in releases.into_iter().filter(|r| r.allowed(channel)) {
+                if let Some(b) = &best
+                    && !version::newer(&r.tag, &b.tag)?
+                {
+                    continue;
+                }
+                best = Some(r);
+            }
+            if !more {
+                break;
+            }
+        }
+        best.ok_or_else(|| Error::new(4, "GitHub 发布列表中没有该频道的有效版本"))
     }
 
     /// 指定标签必须与返回标签一致，不用最新版代替。

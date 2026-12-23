@@ -1,5 +1,22 @@
 use super::*;
 
+/// 大量 Alpha 记录挤满第一页时，Beta 检测仍应找到后续页的可用版本。
+#[test]
+fn release_after_first_page() {
+    let rows = (0..100)
+        .map(|i| json!({"tag_name":format!("v3-alpha.{i}")}))
+        .collect::<Vec<_>>();
+    let (p, requests) = server(vec![
+        (200, "", json!(rows)),
+        (200, "", json!([{"tag_name":"v1.8"},{"tag_name":"v2-rc.1"}])),
+    ]);
+    let r = p
+        .check(&demo(), Source::Github, Channel::Beta, &mut vec![])
+        .unwrap();
+    assert_eq!(r.tag, "v2-rc.1");
+    assert!(requests.lock().unwrap()[1].contains("page=2 "));
+}
+
 /// 正式频道和 Beta 均拒绝无标识的预发布，Alpha 可见。
 #[test]
 fn prerelease_flag() {
