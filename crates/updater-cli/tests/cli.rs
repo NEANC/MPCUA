@@ -1,4 +1,35 @@
 use serde_json::Value;
+
+/// 未配置镜像时明确返回来源错误，额度查询必须先得到授权。
+#[test]
+fn readonly_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("interface.json"),
+        r#"{"interface_version":2,"name":"demo","version":"v1.2","github":"org/repo"}"#,
+    )
+    .unwrap();
+    for (args, code) in [
+        (vec!["check", "--source", "mirrorchyan"], 4),
+        (vec!["cdk", "check"], 2),
+        (
+            vec!["versions", "--proxy", "http://user:private@example.org"],
+            2,
+        ),
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
+            .arg("-p")
+            .arg(dir.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(code));
+        let value: Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(value["error"]["code"], code);
+        assert!(!value.to_string().contains("private"));
+    }
+}
 use std::{fs, process::Command};
 
 /// 使用独立的中文目录验证 PI、M9A 仓库修正和只读行为。

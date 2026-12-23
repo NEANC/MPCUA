@@ -1,0 +1,106 @@
+use chrono::{DateTime, Local, Utc};
+use updater_core::{
+    Error, Project,
+    provider::{Release, Source},
+};
+
+/// 显示目标版本、下载信息和短更新日志。
+pub fn preview(p: &Project, r: &Release) {
+    println!(
+        "\n  当前版本    {}\n  目标版本    {}\n  更新来源    {}",
+        p.current_version,
+        r.tag,
+        source(r.source)
+    );
+    for a in &r.assets {
+        println!(
+            "  {}    {}    {}",
+            a.name,
+            a.size
+                .map(|n| format!("{:.2} MB", n as f64 / 1048576.))
+                .unwrap_or_else(|| "大小未知".into()),
+            if a.sha256.is_some() {
+                "SHA-256"
+            } else {
+                "缺少 SHA-256，禁止安装"
+            }
+        )
+    }
+    if r.source == Source::Github && r.assets.is_empty() {
+        println!("  未找到 Windows x64 CLI 完整包")
+    }
+    if !r.notes.is_empty() {
+        println!(
+            "\n更新日志\n{}",
+            r.notes.lines().take(6).collect::<Vec<_>>().join("\n")
+        )
+    }
+}
+
+/// 输出菜单索引与本地版本标志。
+pub fn versions(p: &Project, rows: &[Release]) {
+    for (i, r) in rows.iter().enumerate() {
+        let v = updater_core::version::parse(&r.tag).unwrap();
+        let status = if Some(&v)
+            == updater_core::version::parse(&p.current_version)
+                .ok()
+                .as_ref()
+        {
+            "当前版本"
+        } else {
+            ""
+        };
+        println!(
+            "  [{:>2}]  {:24}  {}  {}",
+            i + 1,
+            r.tag,
+            if v.pre.is_empty() {
+                "正式版"
+            } else {
+                "预发布"
+            },
+            status
+        )
+    }
+    if rows.is_empty() {
+        println!("没有更多发行记录")
+    }
+}
+
+/// 中文来源名称。
+pub fn source(s: Source) -> &'static str {
+    match s {
+        Source::Auto => "自动",
+        Source::Github => "GitHub",
+        Source::Mirrorchyan => "MirrorChyan",
+    }
+}
+
+/// 转换秒时间戳为本地时间和剩余完整天数。
+pub fn expiry(until: Option<i64>) -> String {
+    let Some(time) = until
+        .filter(|t| *t > 0)
+        .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0))
+    else {
+        return "未知".into();
+    };
+    let left = time - Utc::now();
+    let state = if left.num_seconds() <= 0 {
+        "已过期".to_owned()
+    } else if left.num_days() == 0 {
+        "不足 1 天".to_owned()
+    } else {
+        format!("剩余 {} 天", left.num_days())
+    };
+    format!(
+        "{}（{state}）",
+        time.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
+    )
+}
+
+/// 回退时保留上游错误供排查。
+pub fn print_warnings(items: &[Error]) {
+    for e in items {
+        eprintln!("提示 · {e}，回退到 GitHub")
+    }
+}

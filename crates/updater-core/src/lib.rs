@@ -1,6 +1,7 @@
 //! MaaUpdater 项目更新核心。
 use serde::Serialize;
 pub mod project;
+pub mod provider;
 pub mod version;
 pub use project::Project;
 

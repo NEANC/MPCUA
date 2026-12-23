@@ -1,0 +1,182 @@
+use super::*;
+use serde_json::json;
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+/// 在本地模拟双源，保留请求行用于断言授权次数及目标标签。
+fn server(replies: Vec<(u16, &'static str, Value)>) -> (Provider, Arc<Mutex<Vec<String>>>) {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let captured = sent.clone();
+    thread::spawn(move || {
+        for (status, headers, data) in replies {
+            let (mut conn, _) = socket.accept().unwrap();
+            let mut lines = BufReader::new(&conn).lines();
+            captured
+                .lock()
+                .unwrap()
+                .push(lines.next().unwrap().unwrap());
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = data.to_string();
+            write!(conn,"HTTP/1.1 {status} Status\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let mut p = Provider::new(&Settings {
+        proxy: Some(String::new()),
+        ..Default::default()
+    })
+    .unwrap();
+    p.github = base.clone();
+    p.mirror = base;
+    p.retry_delay = Duration::ZERO;
+    (p, sent)
+}
+
+/// 模拟标准项目的 PI 声明。
+fn demo() -> Project {
+    Project {
+        project: "Demo".into(),
+        label: "Demo".into(),
+        current_version: "v1.0".into(),
+        entry: Some("MaaPiCli.exe"),
+        root: ".".into(),
+        adapted: false,
+        declared_repo: "org/demo".into(),
+        repo: "org/demo".into(),
+        interface_version: 2,
+        rid: Some("Demo-picli".into()),
+        multiplatform: Some(true),
+        mirror_enabled: true,
+    }
+}
+
+/// 免 CDK 检测和授权只各发一次，失败后锁定原标签。
+#[test]
+fn mirror_fallback() {
+    let (provider, sent) = server(vec![
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"2.0","release_note":"News"}}),
+        ),
+        (403, "", json!({"code":7003,"msg":"private"})),
+        (404, "", json!({"message":"sensitive"})),
+    ]);
+    let mut warnings = vec![];
+    let rel = provider
+        .check(&demo(), Source::Auto, Channel::Stable, &mut warnings)
+        .unwrap();
+    assert_eq!(rel.tag, "2.0");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    let err = provider
+        .resolve(
+            &demo(),
+            rel,
+            Source::Auto,
+            Channel::Stable,
+            "private",
+            &mut warnings,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.http_status, Some(404));
+    assert_eq!(warnings[0].business_code, Some(7003));
+    assert!(!format!("{warnings:?} {err:?}").contains("private"));
+    let calls = sent.lock().unwrap();
+    assert!(
+        calls[0].contains("cdk=")
+            && !calls[0].contains("private")
+            && calls[0].contains("arch=amd64")
+    );
+    assert!(calls[1].contains("cdk=private"));
+    assert!(calls[2].contains("/tags/v2.0 "));
+}
+
+/// 普通拒绝和限流要区分，限流等待提示不可丢失。
+#[test]
+fn rate_limit() {
+    for (headers, wait) in [
+        ("", None),
+        ("Retry-After: 45\r\n", Some(45)),
+        ("X-RateLimit-Remaining: 0\r\n", Some(60)),
+    ] {
+        let (p, sent) = server(vec![(403, headers, json!({"message":"secret"}))]);
+        let e = p.versions(&demo(), 1).err().unwrap();
+        assert_eq!(e.retry_after, wait);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(!e.message.contains("secret"));
+    }
+}
+
+/// 过滤草稿、非目标架构和其他客户端，明确处理多候选包。
+#[test]
+fn channel_and_assets() {
+    let names = [
+        "Demo-win-x86_64-v2-PiCLI.zip",
+        "Demo-win-x64-v2-MaaPiCli.zip",
+        "Demo-win-x86_64-MXU.zip",
+        "Demo-linux-amd64.zip",
+        "Demo-win-arm64.zip",
+    ];
+    let assets=names.map(|name|json!({"name":name,"browser_download_url":format!("https://github.com/{name}"),"size":35}));
+    let (p, sent) = server(vec![
+        (503, "", json!({})),
+        (
+            200,
+            "",
+            json!([
+                {"tag_name":"v5","draft":true},{"tag_name":"v3-alpha.1","prerelease":true},{"tag_name":"v2-rc.2","assets":assets,"body":format!("{}: SHA256 {}",names[0],"a".repeat(64))},{"tag_name":"v1.1"}
+            ]),
+        ),
+    ]);
+    let r = p
+        .check(&demo(), Source::Github, Channel::Beta, &mut vec![])
+        .unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert_eq!(r.tag, "v2-rc.2");
+    assert_eq!(r.assets.len(), 2);
+    assert_eq!(r.select(None).unwrap_err().code, 5);
+    assert!(r.select(Some(names[0])).unwrap().sha256.is_some());
+    assert!(r.select(Some(names[1])).unwrap().sha256.is_none());
+    assert_eq!(r.select(Some(names[2])).unwrap_err().code, 5);
+}
+
+/// 授权包不完整时不得回退，更不能输出签名下载链接。
+#[test]
+fn invalid_mirror_package() {
+    let (p, sent) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","url":"https://example.org/secret"}}),
+        ),
+    ]);
+    let mut warnings = vec![];
+    let rel = p
+        .check(&demo(), Source::Auto, Channel::Stable, &mut warnings)
+        .unwrap();
+    let err = p
+        .resolve(
+            &demo(),
+            rel,
+            Source::Auto,
+            Channel::Stable,
+            "key",
+            &mut warnings,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.code, 7);
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert!(warnings.is_empty());
+}
