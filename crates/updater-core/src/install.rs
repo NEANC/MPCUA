@@ -243,7 +243,7 @@ impl Store {
                 fs::create_dir_all(dest.parent().unwrap()).map_err(disk)?;
                 let mut out = File::create_new(&dest).map_err(disk)?;
                 io::copy(&mut File::open(original).map_err(disk)?, &mut out).map_err(disk)?;
-                out.sync_all().map_err(disk)?;
+                drop(out);
                 Some(download::hash(&dest).map_err(disk)?)
             } else {
                 None
@@ -271,9 +271,11 @@ impl Store {
         package::space(&self.state, max)
     }
 
-    /// 每次只替换一个已同步的临时文件，重放时已恢复的内容不再改写。
+    /// 新包同卷重命名，回放时保留备份原件，已恢复的内容不再改写。
     fn apply(&self, target: &Snapshot, from: &Path) -> Result<()> {
         let mut own = None;
+        let staging = self.stage();
+        let fresh = from == staging.join("new");
         for (name, hash) in &target.files {
             let path = guarded(&self.root, name)?;
             if current(&path) {
@@ -293,14 +295,14 @@ impl Store {
                 }
                 let parent = path.parent().unwrap();
                 fs::create_dir_all(parent).map_err(disk)?;
-                let mut file = NamedTempFile::new_in(parent).map_err(disk)?;
-                io::copy(
-                    &mut File::open(guarded(from, name)?).map_err(disk)?,
-                    &mut file,
-                )
-                .map_err(disk)?;
-                file.as_file().sync_all().map_err(disk)?;
-                file.persist(path).map_err(|e| disk(e.error))?;
+                let src = guarded(from, name)?;
+                if fresh {
+                    fs::rename(src, path).map_err(disk)?;
+                } else {
+                    let mut file = NamedTempFile::new_in(&staging).map_err(disk)?;
+                    io::copy(&mut File::open(src).map_err(disk)?, &mut file).map_err(disk)?;
+                    file.persist(path).map_err(|e| disk(e.error))?;
+                }
             } else if path.try_exists().map_err(disk)? {
                 fs::remove_file(path).map_err(disk)?;
             }

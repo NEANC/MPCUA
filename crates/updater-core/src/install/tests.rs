@@ -81,7 +81,10 @@ fn upgrade(root: &Path, v: u8, notify: &impl Fn(Event)) -> Result<()> {
         files.push("special.bin".to_owned());
         fs::write(dest.join("special.bin"), b"added").unwrap();
     }
-    store.install_tree(&p, &format!("v{v}"), files, notify)
+    store.install_tree(&p, &format!("v{v}"), files, notify)?;
+    // 已解压且同卷的文件应直接重命名，避免为数千个资源逐一创建、刷写临时副本。
+    assert!(!dest.join("interface.json").exists());
+    Ok(())
 }
 
 /// 更新仅管理已知文件，回滚支持保留配置或恢复整份快照，回滚本身也可撤销。
