@@ -155,6 +155,7 @@ fn release(value: &Value) -> Result<Release> {
         });
     }
     Ok(Release {
+        prerelease: value["prerelease"] == true || !version::parse(&tag)?.pre.is_empty(),
         tag,
         source: Source::Github,
         notes: clean(body),
@@ -211,19 +212,14 @@ impl Provider {
     /// 稳定频道沿用 GitHub latest，预发布频道按版本优先级选择。
     pub(super) fn github_latest(&self, p: &Project, channel: Channel) -> Result<Release> {
         if channel == Channel::Stable {
-            return release(&self.github_get(p, "/latest")?);
+            let r = release(&self.github_get(p, "/latest")?)?;
+            if r.allowed(channel) {
+                return Ok(r);
+            }
         }
         self.versions(p, 1)?
             .into_iter()
-            .filter(|r| {
-                let Ok(v) = version::parse(&r.tag) else {
-                    return false;
-                };
-                v.pre.is_empty()
-                    || v.pre.starts_with("beta")
-                    || v.pre.starts_with("rc")
-                    || channel == Channel::Alpha
-            })
+            .filter(|r| r.allowed(channel))
             .max_by(|a, b| {
                 version::parse(&a.tag)
                     .unwrap()
@@ -235,7 +231,13 @@ impl Provider {
     /// 指定标签必须与返回标签一致，不用最新版代替。
     pub fn by_tag(&self, p: &Project, tag: &str) -> Result<Release> {
         let expected = version::parse(tag).map_err(|_| Error::new(2, "无效的版本标签"))?;
-        let r = release(&self.github_get(p, &format!("/tags/{tag}"))?)?;
+        let row = match self.github_get(p, &format!("/tags/{tag}")) {
+            Err(e) if e.http_status == Some(404) && !tag.starts_with(['v', 'V']) => {
+                self.github_get(p, &format!("/tags/v{tag}"))?
+            }
+            result => result?,
+        };
+        let r = release(&row)?;
         if version::parse(&r.tag)? != expected {
             return Err(Error::new(7, "GitHub 返回的版本与指定标签不符"));
         }

@@ -1,4 +1,62 @@
 use super::*;
+
+/// 正式频道和 Beta 均拒绝无标识的预发布，Alpha 可见。
+#[test]
+fn prerelease_flag() {
+    let rows = json!([{"tag_name":"v5","prerelease":true},{"tag_name":"v4-alpha.2"},{"tag_name":"v3-rc.1"},{"tag_name":"v2"}]);
+    let (p, _) = server(vec![
+        (200, "", json!({"tag_name":"v4-alpha.2"})),
+        (200, "", rows.clone()),
+        (200, "", rows.clone()),
+        (200, "", rows),
+    ]);
+    for (channel, tag) in [
+        (Channel::Stable, "v2"),
+        (Channel::Beta, "v3-rc.1"),
+        (Channel::Alpha, "v5"),
+    ] {
+        let r = p
+            .check(&demo(), Source::Github, channel, &mut vec![])
+            .unwrap();
+        assert_eq!(r.tag, tag);
+    }
+}
+
+/// 带签名的响应只保留可展示的授权信息。
+#[test]
+fn authorized_metadata() {
+    let (p, sent) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","release_note":"private","url":"https://example.org/file?key=private","sha256":"a".repeat(64),"update_type":"full","filesize":100,"cdk_expired_time":2000000000}}),
+        ),
+    ]);
+    let mut w = vec![];
+    let r = p
+        .check(&demo(), Source::Auto, Channel::Stable, &mut w)
+        .unwrap();
+    let ready = p
+        .resolve(&demo(), r, Source::Auto, Channel::Stable, "private", &mut w)
+        .unwrap();
+    assert_eq!(ready.expires, Some(2000000000));
+    assert_eq!(ready.select(None).unwrap().size, Some(100));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert!(!serde_json::to_string(&ready).unwrap().contains("private"));
+    assert!(!format!("{ready:?}").contains("private"));
+}
+
+/// 手动省略 v 前缀时，仅在原标签不存在后尝试同版本前缀。
+#[test]
+fn short_tag() {
+    let (p, calls) = server(vec![
+        (404, "", json!({})),
+        (200, "", json!({"tag_name":"v2.1"})),
+    ]);
+    assert_eq!(p.by_tag(&demo(), "2.1").unwrap().tag, "v2.1");
+    assert!(calls.lock().unwrap()[1].contains("/tags/v2.1 "));
+}
 use serde_json::json;
 use std::{
     io::{BufRead, BufReader, Write},

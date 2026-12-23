@@ -138,7 +138,12 @@ impl Project {
         });
         let mirror_enabled = entry.is_some()
             && !m9a
-            && rid.as_ref().is_some_and(|r| !r.eq_ignore_ascii_case("M9A"))
+            && rid.as_ref().is_some_and(|r| {
+                // 同一项目可能共用 GUI 的 PI，不能仅凭本地有 CLI 就向通用 RID 申请下载。
+                r.split(['-', '_', '.']).any(|part| {
+                    part.eq_ignore_ascii_case("picli") || part.eq_ignore_ascii_case("maapicli")
+                })
+            })
             && pi.mirrorchyan_multiplatform.is_some();
         let label = if pi.label.is_empty() || pi.label.starts_with('$') {
             if adapted {
@@ -183,7 +188,7 @@ impl Project {
         {
             "尚未确认 PiCLI 对应资源，禁用 M9A 镜像"
         } else {
-            "缺少有效的 PiCLI 入口、RID 或多平台声明"
+            "未确认 PiCLI 专用 RID，或缺少有效入口和多平台声明"
         }
     }
 }

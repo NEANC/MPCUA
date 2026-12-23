@@ -1,4 +1,25 @@
 use std::fs;
+
+/// 同名项目可以有多个客户端，未指明 PiCLI 的 RID 不用于授权。
+#[test]
+fn mirror_identity() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("MaaPiCli.exe"), b"MZ").unwrap();
+    for (rid, enabled) in [
+        ("Demo", false),
+        ("Demo-MFAA", false),
+        ("Demo-PiCLI", true),
+        ("Demo_MaaPiCli", true),
+    ] {
+        let pi = serde_json::json!({"interface_version":2,"name":"demo","version":"1.2","github":"org/demo","mirrorchyan_rid":rid,"mirrorchyan_multiplatform":false});
+        fs::write(d.path().join("interface.json"), pi.to_string()).unwrap();
+        assert_eq!(
+            Project::load(d.path()).unwrap().mirror_enabled,
+            enabled,
+            "{rid}"
+        );
+    }
+}
 use updater_core::{Project, version::parse};
 
 /// 缺失入口、混合客户端只允许查询本地信息。

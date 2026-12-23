@@ -84,12 +84,16 @@ impl Provider {
         let data = self.mirror_get(p, channel, key)?;
         let tag = remote_tag(data["version_name"].as_str().unwrap_or_default())?;
         let mut r = Release {
+            prerelease: !version::parse(&tag)?.pre.is_empty(),
             tag,
             source: Source::Mirrorchyan,
             notes: String::new(),
             assets: vec![],
             expires: None,
         };
+        if !r.allowed(channel) {
+            return Err(Error::new(4, "镜像返回了不属于当前频道的版本"));
+        }
         if key.is_empty() {
             r.notes = clean(data["release_note"].as_str().unwrap_or_default());
         } else {

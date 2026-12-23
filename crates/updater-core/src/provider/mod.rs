@@ -90,6 +90,7 @@ impl Asset {
 #[derive(Clone, Debug, Serialize)]
 pub struct Release {
     pub tag: String,
+    pub prerelease: bool,
     pub notes: String,
     pub source: Source,
     pub assets: Vec<Asset>,
@@ -97,6 +98,15 @@ pub struct Release {
 }
 
 impl Release {
+    /// 兼顾 API 的预发布标记和版本号后缀，未知预发布仅在 Alpha 中展示。
+    fn allowed(&self, channel: Channel) -> bool {
+        !self.prerelease
+            || channel == Channel::Alpha
+            || (channel == Channel::Beta
+                && version::parse(&self.tag)
+                    .is_ok_and(|v| v.pre.starts_with("beta") || v.pre.starts_with("rc")))
+    }
+
     /// 只允许在经过类型和平台筛选的候选中精确选择。
     pub fn select(&self, name: Option<&str>) -> Result<&Asset> {
         match name {
