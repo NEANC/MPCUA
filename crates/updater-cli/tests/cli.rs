@@ -1,5 +1,106 @@
 use serde_json::Value;
 
+/// 机器模式在发出请求或写入前检查授权，拒绝不适用的参数。
+#[test]
+fn unattended() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("interface.json"),
+        r#"{"interface_version":2,"version":"1.0","name":"Demo"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("MaaPiCli.exe"), b"local").unwrap();
+    for (args, code) in [
+        (vec!["update"], 2),
+        (vec!["rollback"], 2),
+        (vec!["rollback", "--restore-config", "--yes"], 9),
+        (
+            vec!["update", "-y", "--tag", "v2", "--source", "mirrorchyan"],
+            2,
+        ),
+        (
+            vec![
+                "update",
+                "-y",
+                "--asset",
+                "demo.zip",
+                "--source",
+                "mirrorchyan",
+            ],
+            2,
+        ),
+        (vec!["update", "-y", "-t", "33"], 2),
+        (
+            vec!["update", "-y", "--proxy", "http://user:private@localhost"],
+            2,
+        ),
+        (vec!["update", "--source", "github", "-y", "-t", "1"], 4),
+        (vec!["check", "--yes"], 2),
+        (vec!["rollback", "--proxy", "http://localhost"], 2),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
+            .arg("--project")
+            .arg(dir.path())
+            .args(&args)
+            .arg("--json")
+            .env("MAA_UPDATER_MIRRORCHYAN_CDK", "private")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(v["error"]["code"], code);
+        assert!(!v.to_string().contains("private"));
+        assert!(output.stderr.is_empty());
+    }
+    assert!(!dir.path().join(".maa-updater").exists());
+}
+
+/// 从其他工作目录运行同目录部署的程序，修改会话设置后回到主菜单。
+#[test]
+fn bundled_menu() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("interface.json"),
+        r#"{"interface_version":2,"version":"1.1","name":"Sample"}"#,
+    )
+    .unwrap();
+    let exe = dir.path().join("MaaUpdater.exe");
+    fs::copy(env!("CARGO_BIN_EXE_MaaUpdater"), &exe).unwrap();
+    let mut child = Command::new(&exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"4\n1\n2\n3\n8\n0\n6\n0\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    for word in [
+        "Sample",
+        "Beta",
+        "[1] 检查更新",
+        "[2] 指定版本",
+        "[3] 回滚版本",
+        "[5] MirrorChyan",
+        "项目 ID",
+        "下载线程      8",
+    ] {
+        assert!(text.contains(word), "缺少 {word}")
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    let version = Command::new(exe).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        "MaaUpdater 1.0.0"
+    );
+}
+
 /// 未配置镜像时明确返回来源错误，额度查询必须先得到授权。
 #[test]
 fn readonly_commands() {

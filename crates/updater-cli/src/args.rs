@@ -84,6 +84,32 @@ pub enum Command {
     Info,
     /// 免 CDK 检测项目版本，有更新时退出码为 10
     Check(Query),
+    /// 安装更新。指定版本或文件名时使用 GitHub
+    Update {
+        #[command(flatten)]
+        query: Query,
+        /// 指定发行标签，可降级
+        #[arg(long)]
+        tag: Option<String>,
+        /// 从符合要求的候选中选择完整文件名
+        #[arg(long)]
+        asset: Option<String>,
+        /// GitHub 下载线程，默认 4，镜像固定单连接
+        #[arg(short='t',long,value_parser=clap::value_parser!(u8).range(1..=32))]
+        threads: Option<u8>,
+        /// 授权下载和安装
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// 从本地备份离线恢复项目
+    Rollback {
+        /// 同时恢复备份时的配置
+        #[arg(long)]
+        restore_config: bool,
+        /// 授权回滚
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// 查看 GitHub 发布记录
     Versions {
         #[command(flatten)]

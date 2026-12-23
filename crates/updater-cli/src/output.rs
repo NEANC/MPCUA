@@ -38,15 +38,19 @@ pub fn preview(p: &Project, r: &Release) {
 }
 
 /// 输出菜单索引与本地版本标志。
-pub fn versions(p: &Project, rows: &[Release]) {
+pub fn versions(p: &Project, rows: &[Release], page: u32) {
+    let current = updater_core::version::parse(&p.current_version).ok();
+    let latest = rows
+        .iter()
+        .filter(|r| page == 1 && !r.prerelease)
+        .filter_map(|r| updater_core::version::parse(&r.tag).ok())
+        .max_by(|a, b| a.cmp_precedence(b));
     for (i, r) in rows.iter().enumerate() {
         let v = updater_core::version::parse(&r.tag).unwrap();
-        let status = if Some(&v)
-            == updater_core::version::parse(&p.current_version)
-                .ok()
-                .as_ref()
-        {
+        let status = if Some(&v) == current.as_ref() {
             "当前版本"
+        } else if Some(&v) == latest.as_ref() {
+            "最新正式版"
         } else {
             ""
         };
@@ -54,7 +58,7 @@ pub fn versions(p: &Project, rows: &[Release]) {
             "  [{:>2}]  {:24}  {}  {}",
             i + 1,
             r.tag,
-            if v.pre.is_empty() {
+            if !r.prerelease {
                 "正式版"
             } else {
                 "预发布"
@@ -102,5 +106,53 @@ pub fn expiry(until: Option<i64>) -> String {
 pub fn print_warnings(items: &[Error]) {
     for e in items {
         eprintln!("提示 · {e}，回退到 GitHub")
+    }
+}
+
+/// 仅展示时去掉 Windows 本地路径的长路径前缀。
+pub fn directory(p: &Project) -> String {
+    let s = p.root.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+    }
+}
+
+/// JSON 禁用进度输出。普通终端按阶段显示速度和进度。
+pub fn progress(size: Option<u64>, machine: bool) -> impl Fn(updater_core::install::Event) + Sync {
+    use indicatif::{ProgressBar, ProgressStyle};
+    use updater_core::install::Event;
+    let bar = if machine {
+        ProgressBar::hidden()
+    } else if let Some(n) = size {
+        ProgressBar::new(n).with_style(
+            ProgressStyle::with_template("      {bar:24} {percent:>3}%  {bytes_per_sec}").unwrap(),
+        )
+    } else {
+        ProgressBar::new_spinner()
+            .with_style(ProgressStyle::with_template("      {bytes}  {bytes_per_sec}").unwrap())
+    };
+    move |event| {
+        if machine {
+            return;
+        }
+        match event {
+            Event::Step(i) => {
+                if i == 2 {
+                    bar.finish_and_clear()
+                }
+                let label = [
+                    "下载发行包",
+                    "验证文件完整性",
+                    "验证项目与客户端",
+                    "创建版本备份",
+                    "安装更新",
+                    "验证安装结果",
+                ][usize::from(i) - 1];
+                eprintln!("[{i}/6] {label}");
+            }
+            Event::Bytes(n) => bar.inc(n),
+        }
     }
 }

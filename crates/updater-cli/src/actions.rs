@@ -1,0 +1,200 @@
+//! 菜单和一次性命令共享目标确认、授权、选包和安装流程。
+use crate::{menu, output::*};
+use serde_json::json;
+use std::io::{self, IsTerminal};
+use updater_core::{
+    Error, Project, Result, install,
+    provider::{Provider, Release, Settings, Source},
+    rollback, version,
+};
+
+#[derive(Default)]
+pub struct Session {
+    pub settings: Settings,
+    pub key: String,
+    pub expires: Option<i64>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Mode {
+    pub machine: bool,
+    pub yes: bool,
+}
+
+impl Mode {
+    /// 拒绝用重定向输入代替脚本的显式授权。
+    pub fn authorize(self) -> Result<()> {
+        if !self.yes && (self.machine || !io::stdin().is_terminal() || !io::stdout().is_terminal())
+        {
+            Err(Error::new(2, "此操作需要 --yes 明确授权"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 未传 --yes 时，只有真实终端才能确认。
+    pub fn confirm(self, question: &str) -> Result<()> {
+        self.authorize()?;
+        if self.yes {
+            Ok(())
+        } else {
+            menu::confirm(question)
+        }
+    }
+}
+
+/// 将相同的检查结果用于只读检查和无需更新的安装请求。
+pub fn checked(
+    p: &Project,
+    s: &Settings,
+    r: &Release,
+    warnings: &[Error],
+    machine: bool,
+) -> Result<bool> {
+    let available = version::newer(&r.tag, &p.current_version)?;
+    if machine {
+        println!(
+            "{}",
+            json!({
+                "status":if available{"update_available"}else{"up_to_date"},
+                "project":p.project,"current_version":p.current_version,"target_version":r.tag,
+                "channel":s.channel,"source":r.source,"asset":r.select(None).ok().map(|a|&a.name),
+                "candidates":r.assets,"warnings":warnings,"error":null
+            })
+        );
+    } else {
+        print_warnings(warnings);
+        preview(p, r);
+        if !available {
+            println!("无需更新")
+        }
+    }
+    Ok(available)
+}
+
+impl Session {
+    /// 先确认是否申请付费链接，再确认实际来源和安装目录。
+    pub fn install(
+        &mut self,
+        p: &Project,
+        provider: &Provider,
+        r: Release,
+        mode: Mode,
+        name: Option<&str>,
+        mut warnings: Vec<Error>,
+    ) -> Result<()> {
+        mode.authorize()?;
+        p.require_entry()?;
+        let s = &self.settings;
+        if r.source == Source::Mirrorchyan && !self.key.is_empty() {
+            mode.confirm(&format!(
+                "向 MirrorChyan 申请 {} 的下载链接，可能消耗一次额度，继续吗",
+                r.tag
+            ))?;
+        }
+        let r = provider.resolve(p, r, s.source, s.channel, &self.key, &mut warnings)?;
+        if !mode.machine {
+            print_warnings(&warnings)
+        }
+        if r.source == Source::Mirrorchyan {
+            self.expires = r.expires;
+            if !mode.machine {
+                println!("CDK 有效期    {}", expiry(self.expires))
+            }
+        }
+        let chosen = if !mode.yes && name.is_none() && r.assets.len() > 1 {
+            for (i, a) in r.assets.iter().enumerate() {
+                println!(
+                    "  [{}] {}    {}",
+                    i + 1,
+                    a.name,
+                    if a.sha256.is_some() {
+                        "SHA-256"
+                    } else {
+                        "缺少摘要"
+                    }
+                )
+            }
+            let n = menu::ask("请选择发行包，0 返回")?;
+            if n == "0" {
+                return Err(Error::new(130, "操作已取消"));
+            }
+            let a = n
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| r.assets.get(i))
+                .ok_or_else(|| Error::new(5, "无效的候选编号"))?;
+            r.select(Some(&a.name))?
+        } else {
+            r.select(name)?
+        };
+        chosen.checked_hash()?;
+        let downgrade = version::newer(&p.current_version, &r.tag)?;
+        if !mode.machine {
+            if downgrade {
+                eprintln!("警告 · 正在降级，当前配置可能不兼容旧版本。")
+            }
+            println!(
+                "  安装目录    {}\n  更新来源    {}\n  发行包      {}",
+                directory(p),
+                source(r.source),
+                chosen.name
+            );
+        }
+        mode.confirm(&format!(
+            "确认{} {} → {}",
+            if downgrade { "降级" } else { "更新" },
+            p.current_version,
+            r.tag
+        ))?;
+        let progress = progress(chosen.size, mode.machine);
+        install::install(p, &r.tag, chosen, r.source, s, &progress)?;
+        let actual = Project::load(&p.root)?;
+        if mode.machine {
+            println!(
+                "{}",
+                json!({"status":"updated","project":p.project,"current_version":actual.current_version,
+                "target_version":r.tag,"backup_version":p.current_version,"downgrade":downgrade,
+                "channel":s.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
+                "expiry":r.expires.map(|t|expiry(Some(t))),"warnings":warnings,"error":null})
+            );
+        } else {
+            println!(
+                "✓ 更新完成\n  当前版本    {}\n  可回滚版本  {}",
+                actual.current_version, p.current_version
+            )
+        }
+        Ok(())
+    }
+}
+
+/// 统一两种回滚模式的确认与结果。
+pub fn restore(p: &Project, config: bool, mode: Mode) -> Result<()> {
+    mode.authorize()?;
+    let backup = rollback::info(&p.root)?.ok_or_else(|| Error::new(9, "没有可用备份"))?;
+    let action = if config {
+        "覆盖当前配置，恢复备份配置"
+    } else {
+        "保留当前配置"
+    };
+    mode.confirm(&format!(
+        "确认在 {} 回滚 {} → {}，并{}",
+        directory(p),
+        p.current_version,
+        backup.version,
+        action
+    ))?;
+    rollback::restore(p, config)?;
+    let actual = Project::load(&p.root)?;
+    if mode.machine {
+        println!(
+            "{}",
+            json!({"status":"rolled_back","project":p.project,"current_version":actual.current_version,
+            "backup_version":p.current_version,"restored_config":config,"error":null})
+        )
+    } else {
+        println!("✓ 已恢复 {}，{}", actual.current_version, action)
+    }
+    Ok(())
+}

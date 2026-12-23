@@ -1,19 +1,17 @@
+mod actions;
 mod args;
+use actions::{Mode, Session, checked};
 mod menu;
 mod output;
 use args::{Args, Cdk, Command};
 use clap::Parser;
 use output::*;
 use serde_json::json;
-use std::{
-    env,
-    io::{self, IsTerminal},
-    process::ExitCode,
-};
+use std::{env, process::ExitCode};
 use updater_core::{
-    Error, Project, Result,
-    provider::{Channel, Provider},
-    version,
+    Error, Project, Result, install,
+    provider::{Channel, Provider, Source},
+    rollback, version,
 };
 
 /// 提取一次环境凭据。只在 main 起始处、创建线程和子进程之前调用。
@@ -32,17 +30,6 @@ fn take_key() -> String {
     key
 }
 
-/// 在非交互终端和 JSON 模式下，写入或消耗额度前必须明确授权。
-fn confirm(machine: bool, yes: bool, question: &str) -> Result<()> {
-    if yes {
-        return Ok(());
-    }
-    if machine || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(Error::new(2, "此操作需要 --yes 明确授权"));
-    }
-    menu::confirm(question)
-}
-
 /// 依据程序位置解析项目，路径参数优先。
 fn run(args: Args, mut key: String) -> Result<u8> {
     let root = match args.project {
@@ -57,12 +44,17 @@ fn run(args: Args, mut key: String) -> Result<u8> {
     if args.command.is_none() && machine {
         return Err(Error::new(2, "--json 需要配合子命令"));
     }
+    if install::recover(&root)? && !machine {
+        eprintln!("已处理上次中断的安装事务");
+    }
     let p = Project::load(&root)?;
     match args.command {
-        None => menu::run(p)?,
+        None => menu::run(p, key)?,
         Some(Command::Info) => {
             if machine {
                 let mut value = json!(p);
+                value["backup"] = json!(rollback::info(&p.root)?);
+                value["root"] = json!(directory(&p));
                 value["status"] = json!("ok");
                 value["error"] = json!(null);
                 value["mirror_status"] = json!(p.mirror_status());
@@ -75,21 +67,63 @@ fn run(args: Args, mut key: String) -> Result<u8> {
             let s = query.settings()?;
             let mut warnings = vec![];
             let r = Provider::new(&s)?.check(&p, s.source, s.channel, &mut warnings)?;
-            let available = version::newer(&r.tag, &p.current_version)?;
-            if machine {
-                println!(
-                    "{}",
-                    json!({"status":if available{"update_available"}else{"up_to_date"},"project":p.project,"current_version":p.current_version,
-                "target_version":r.tag,"channel":s.channel,"source":r.source,"asset":r.select(None).ok().map(|a|&a.name),"candidates":r.assets,"warnings":warnings,"error":null})
-                );
+            return Ok(if checked(&p, &s, &r, &warnings, machine)? {
+                10
             } else {
-                print_warnings(&warnings);
-                preview(&p, &r);
-                if !available {
-                    println!("无需更新")
+                0
+            });
+        }
+        Some(Command::Rollback {
+            restore_config,
+            yes,
+        }) => actions::restore(&p, restore_config, Mode { machine, yes })?,
+        Some(Command::Update {
+            query,
+            tag,
+            asset,
+            threads,
+            yes,
+        }) => {
+            let mode = Mode { machine, yes };
+            let mut s = query.settings()?;
+            if tag.is_some() || asset.is_some() {
+                if s.source == Source::Mirrorchyan {
+                    return Err(Error::new(
+                        2,
+                        "--tag 和 --asset 不能与 MirrorChyan 同时使用",
+                    ));
                 }
+                s.source = Source::Github;
             }
-            return Ok(if available { 10 } else { 0 });
+            if let Some(t) = threads {
+                if s.source == Source::Mirrorchyan {
+                    return Err(Error::new(2, "MirrorChyan 仅支持单连接"));
+                }
+                s.threads = t;
+            }
+            mode.authorize()?;
+            p.require_entry()?;
+            let provider = Provider::new(&s)?;
+            let mut warnings = vec![];
+            let release = if let Some(tag) = tag {
+                provider.by_tag(&p, &tag)?
+            } else {
+                let r = provider.check(&p, s.source, s.channel, &mut warnings)?;
+                if !version::newer(&r.tag, &p.current_version)? {
+                    checked(&p, &s, &r, &warnings, machine)?;
+                    return Ok(0);
+                }
+                r
+            };
+            if !machine {
+                preview(&p, &release)
+            }
+            Session {
+                settings: s,
+                key,
+                expires: None,
+            }
+            .install(&p, &provider, release, mode, asset.as_deref(), warnings)?;
         }
         Some(Command::Versions { net, page }) => {
             let rows = Provider::new(&net.settings()?)?.versions(&p, page)?;
@@ -99,12 +133,12 @@ fn run(args: Args, mut key: String) -> Result<u8> {
                     json!({"status":"ok","page":page,"versions":rows,"error":null})
                 )
             } else {
-                versions(&p, &rows)
+                versions(&p, &rows, page)
             }
         }
         Some(Command::Cdk(Cdk::Check { net, yes })) => {
             let provider = Provider::new(&net.settings()?)?;
-            confirm(machine, yes, "查询可能消耗一次当日下载额度，继续吗")?;
+            Mode { machine, yes }.confirm("查询可能消耗一次当日下载额度，继续吗")?;
             if key.is_empty() && !machine && !yes {
                 key = menu::read_key()?
             }
@@ -131,7 +165,24 @@ fn main() -> ExitCode {
     let key = take_key();
     let machine = env::args_os().any(|s| s == "--json");
     let result = match Args::try_parse() {
-        Ok(a) => run(a, key),
+        Ok(a) => {
+            // 中断时不删除事务文件，下一次启动先恢复现场。
+            if ctrlc::set_handler(move || {
+                if machine {
+                    println!(
+                        "{}",
+                        json!({"status":"error","error":Error::new(130,"用户中断")})
+                    )
+                }
+                std::process::exit(130);
+            })
+            .is_err()
+            {
+                Err(Error::new(1, "无法注册中断处理"))
+            } else {
+                run(a, key)
+            }
+        }
         Err(e) if e.exit_code() == 0 => {
             if !machine {
                 e.exit()
