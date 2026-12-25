@@ -107,7 +107,8 @@ fn bundled_menu() {
     let text = String::from_utf8(out.stdout).unwrap();
     for word in [
         "MaaAshArms",
-        "MXU",
+        "客户端      未知 · Windows x64",
+        "客户端 UI    未知",
         "Beta",
         "[1] 检查更新",
         "[2] 指定版本",
@@ -375,6 +376,7 @@ fn info_is_local() {
     let info: Value = serde_json::from_slice(&run.stdout).unwrap();
     assert_eq!(info["repo"], "melancholyFishAndWater/MaaAshArms");
     assert_eq!(info["entry"], "MaaAshArms.exe");
+    assert_eq!(info.get("client_ui"), Some(&Value::Null));
     assert_eq!(info["mirror_enabled"], true);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     fs::write(dir.path().join("interface.json"),r#"{
@@ -384,6 +386,52 @@ fn info_is_local() {
     }"#).unwrap();
     fs::write(dir.path().join("M9A.exe"), b"local").unwrap();
     assert_eq!(cmd.output().unwrap().status.code(), Some(3));
+}
+
+/// 旧安装可能残留另一套 UI 的文件，不能代替当前入口的产品信息。
+#[test]
+fn client_ui_ignores_leftovers() {
+    let dir = fixture(true);
+    for name in ["MFAAvalonia.dll", "MXU-NOTICE", "MFAAvalonia.exe"] {
+        fs::write(dir.path().join(name), b"leftover").unwrap();
+    }
+    let (menu, _) = run_menu(&dir, b"9\n0\n", "");
+    assert!(menu.contains("客户端      未知 · Windows x64"));
+    assert!(menu.contains("客户端 UI    未知"));
+    assert!(menu.contains("MirrorChyan 可用"));
+}
+
+/// 入口缺少产品名时，仅采用能唯一指向一套 UI 的运行库与专用文件组合。
+#[test]
+fn client_ui_from_layout() {
+    let dir = fixture(true);
+    let root = dir.path();
+    let info = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
+            .arg("-p")
+            .arg(root)
+            .args(["info", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    fs::create_dir(root.join("maafw")).unwrap();
+    fs::write(root.join("maafw/MaaFramework.dll"), b"framework").unwrap();
+    assert_eq!(info()["client_ui"], Value::Null);
+    fs::write(root.join("MXU-NOTICE"), b"mxu").unwrap();
+    assert_eq!(info()["client_ui"], "MXU");
+    fs::create_dir_all(root.join("runtimes/win-x64/native")).unwrap();
+    fs::write(
+        root.join("runtimes/win-x64/native/MaaFramework.dll"),
+        b"framework",
+    )
+    .unwrap();
+    fs::write(root.join("MFAAvalonia.dll"), b"mfa").unwrap();
+    fs::write(root.join("MFAAvalonia.runtimeconfig.json"), b"{}").unwrap();
+    assert_eq!(info()["client_ui"], Value::Null);
+    fs::remove_file(root.join("maafw/MaaFramework.dll")).unwrap();
+    assert_eq!(info()["client_ui"], "MFAAvalonia");
 }
 
 /// 再次操作时回到菜单，重定向输入结束也能退出。

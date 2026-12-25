@@ -1,6 +1,6 @@
 # MaaAshArms 临时更新器
 
-在 [MaaAshArms](https://github.com/melancholyFishAndWater/MaaAshArms) 内置更新不可用时，使用本分支的 `MaaAshArmsUpdater.exe` 更新 **Windows x64 桌面版**，包括 MXU、MaaFramework、Python 运行时和任务资源。运行更新器无需安装 Rust 或 Python。
+在 [MaaAshArms](https://github.com/melancholyFishAndWater/MaaAshArms) 内置更新不可用时，使用本分支的 `MaaAshArmsUpdater.exe` 更新 **Windows x64 桌面版**，包括客户端、MaaFramework、Python 运行时和任务资源。运行更新器无需安装 Rust 或 Python。
 
 ## 使用
 
@@ -10,6 +10,12 @@
 4. 按 `1` 检查更新，核对目标版本后按 `1` 下载并安装。在提示时确认。看到“更新完成”后再启动客户端。
 
 主菜单直接显示常用设置。按 `6` 切换来源，`7` 切换频道，`8` 调整 GitHub 下载线程，`9` 查看项目信息。`R` 只重置常用设置，清除 CDK 请按 `X`。
+
+主菜单和项目信息显示 `MaaAshArms.exe` 对应的 UI。更新器读取入口的 Windows 产品名和文件描述，再核对运行库位置。若入口与唯一的运行库布局矛盾，显示“未知”。`info --json` 的 `client_ui` 字段对应 `MXU`、`MFAAvalonia` 或 `null`。
+
+入口没有可识别的产品信息时，只有一套布局且有配套文件才推断 UI。MXU 需同时有 `maafw/MaaFramework.dll` 和 `MXU-NOTICE`。MFAAvalonia 需同时有 `MFAAvalonia.dll`、`MFAAvalonia.runtimeconfig.json` 和 `runtimes/win-x64/native/MaaFramework.dll`。两套布局共存时以入口信息为准，仍无法识别则显示“未知”。
+
+**界面识别只用于显示。** 更新器不会按当前 UI 筛选发行包，更新后 UI 可能改变。全量包仍须包含 `maafw/MaaFramework.dll`，仅有旧版 `runtimes/` 布局的 MFAAvalonia 包无法通过全量安装校验。
 
 菜单修改的 GitHub 代理、来源、频道和线程数会自动保存到客户端目录下的 `.maa-updater/settings.json`，下次打开菜单时恢复。更新和回滚不会覆盖它。CDK 和有效期不写入此文件。命令行子命令独立使用参数和默认值，不读写菜单设置或已保存的 CDK。
 

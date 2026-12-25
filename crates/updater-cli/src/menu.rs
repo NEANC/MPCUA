@@ -69,10 +69,11 @@ pub fn info(p: &Project) {
         None => ("未知", "未知"),
     };
     println!(
-        "  项目 ID      {}\n  PI 协议版本  {}\n  项目版本     {}\n  客户端入口   {}\n  项目目录     {}\n  声明仓库     {}\n  更新仓库     {}\n  识别方式     {}\n  镜像 RID     {}\n  多平台       {multi}\n  平台参数     {platform}\n  镜像状态     {}",
+        "  项目 ID      {}\n  PI 协议版本  {}\n  项目版本     {}\n  客户端 UI    {}\n  客户端入口   {}\n  项目目录     {}\n  声明仓库     {}\n  更新仓库     {}\n  识别方式     {}\n  镜像 RID     {}\n  多平台       {multi}\n  平台参数     {platform}\n  镜像状态     {}",
         p.project,
         p.interface_version,
         p.current_version,
+        p.client_ui().unwrap_or("未知"),
         p.entry.unwrap_or("未知或冲突"),
         directory(p),
         p.declared_repo,
@@ -387,7 +388,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         };
         println!(
             "\n  MaaAshArmsUpdater {}  ·  灰烬战线小助手更新器\n\
-             \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
+             \n  项目名称    {}\n  当前版本    {}\n  客户端      {} · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
              \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
              \n  [1] 检查更新    [2] 指定版本    [3] 回滚版本\n\
              \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
@@ -396,6 +397,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             crate::VERSION,
             p.label,
             p.current_version,
+            p.client_ui().unwrap_or("未知"),
             directory(&p),
             p.mirror_status(),
             channel(s.channel),

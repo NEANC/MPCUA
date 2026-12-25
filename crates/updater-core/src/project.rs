@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+mod ui;
+
 pub const ASH_ARMS_REPO: &str = "melancholyFishAndWater/MaaAshArms";
 pub const ASH_ARMS_ENTRY: &str = "MaaAshArms.exe";
 
@@ -200,6 +203,29 @@ impl Project {
             multiplatform: pi.mirrorchyan_multiplatform,
             mirror_enabled,
         })
+    }
+
+    /// 交叉核对入口和运行库布局。只用于展示，不参与选包或安装。
+    pub fn client_ui(&self) -> Option<&'static str> {
+        if self.entry != Some(ASH_ARMS_ENTRY) {
+            return None;
+        }
+        #[cfg(windows)]
+        let product = ui::detect(&self.root.join(ASH_ARMS_ENTRY));
+        #[cfg(not(windows))]
+        let product = None;
+        let has = |file: &str| self.root.join(file).is_file();
+        let mxu = has("maafw/MaaFramework.dll");
+        let mfa = has("MFAAvalonia.dll")
+            && has("MFAAvalonia.runtimeconfig.json")
+            && has("runtimes/win-x64/native/MaaFramework.dll");
+        match (mxu, mfa, product) {
+            (true, false, Some("MFAAvalonia")) | (false, true, Some("MXU")) => None,
+            (true, false, None) if has("MXU-NOTICE") => Some("MXU"),
+            (false, true, None) => Some("MFAAvalonia"),
+            // 两套布局共存时，只有入口本身能指明当前客户端。
+            _ => product,
+        }
     }
 
     /// 在授权、下载和安装前拒绝不明确的客户端。

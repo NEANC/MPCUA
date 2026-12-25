@@ -194,7 +194,7 @@ impl Session {
             let scope = if incremental {
                 "按清单增删和替换文件，保留未变更的资源。"
             } else {
-                "替换 MXU 和整套 agent、resource，这两个目录的自定义文件会移除。"
+                "替换客户端和整套 agent、resource，这两个目录的自定义文件会移除。"
             };
             println!(
                 "  安装目录    {}\n  更新来源    {}\n  发行包      {}\n  更新方式    {} · {}\n  {scope}\n  保留配置与日志。请先退出 MaaAshArms。",

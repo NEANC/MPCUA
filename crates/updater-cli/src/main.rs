@@ -65,6 +65,7 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
         Some(Command::Info) => {
             if machine {
                 let mut value = json!(p);
+                value["client_ui"] = json!(p.client_ui());
                 value["backup"] = json!(rollback::info(&p.root)?);
                 value["root"] = json!(directory(&p));
                 value["status"] = json!("ok");
