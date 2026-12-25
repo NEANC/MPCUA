@@ -131,15 +131,6 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
             };
         }
         "6" => {
-            s.source = match submenu("[1] 自动  [2] GitHub  [3] MirrorChyan  [0] 返回")?.as_str()
-            {
-                "1" => Source::Auto,
-                "2" => Source::Github,
-                "3" => Source::Mirrorchyan,
-                _ => return Ok(()),
-            }
-        }
-        "7" => {
             s.channel = match submenu("[1] 正式版  [2] Beta  [3] Alpha  [0] 返回")?.as_str() {
                 "1" => Channel::Stable,
                 "2" => Channel::Beta,
@@ -147,7 +138,7 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
                 _ => return Ok(()),
             }
         }
-        "8" => match submenu("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
+        "7" => match submenu("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
             Ok(n @ 1..=32) => s.threads = n,
             Ok(0) => return Ok(()),
             _ => return Err(Error::new(2, "请填写 1～32 之间的整数")),
@@ -440,12 +431,18 @@ fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Resul
 
 /// 菜单启动时检查一次，项目或查询条件改变后重新检查。
 pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
+    let mut settings = install::load_settings(&p.root).unwrap_or_else(|e| {
+        eprintln!("提示 · {e}，使用默认设置。");
+        Settings::default()
+    });
+    let source_changed = settings.source != Source::Auto;
+    settings.source = Source::Auto;
+    if source_changed && let Err(e) = install::save_settings(&p, &settings) {
+        eprintln!("提示 · 设置未保存，仅本次运行有效。{e}");
+    }
     let mut session = Session {
         key,
-        settings: install::load_settings(&p.root).unwrap_or_else(|e| {
-            eprintln!("提示 · {e}，使用默认设置。");
-            Settings::default()
-        }),
+        settings,
         ..Default::default()
     };
     #[cfg(windows)]
@@ -471,15 +468,6 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             Ok(None) => "无".into(),
             Err(e) => e.message,
         };
-        let provider = if s.source == Source::Auto {
-            if p.mirror_enabled {
-                "自动（MirrorChyan 优先）"
-            } else {
-                "自动（GitHub）"
-            }
-        } else {
-            source(s.source)
-        };
         let proxy = match s.proxy.as_deref() {
             None => "跟随系统环境",
             Some("") => "直连",
@@ -498,8 +486,8 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
              \n  项目名称    {}\n  当前版本    {}\n  最新版本    {}\n  客户端      {} · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
              \n  MirrorChyan 状态    {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
              \n  [1] 更新摘要    [2] 指定版本    [3] 回滚版本\n\
-             \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] MirrorChyan CDK 管理\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
-             \n  [9] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
+             \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] MirrorChyan CDK 管理\n  [6] 更新频道      {}\n  [7] 下载线程      {}（仅 GitHub）\n\
+             \n  [8] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
              \n  更新前请退出 MaaAshArms。\n",
             crate::VERSION,
             p.label,
@@ -528,7 +516,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             "5" => cdk(&p, &mut session, true),
             "c" => cdk(&p, &mut session, false),
             "x" => clear_cdk(&p, &mut session),
-            "9" => {
+            "8" => {
                 info(&p);
                 submenu("[0] 返回")?;
                 Ok(())

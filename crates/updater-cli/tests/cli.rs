@@ -111,7 +111,7 @@ fn bundled_menu() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"8\n8\n4\nsocks5h://127.0.0.1:31088\n4\n2\n6\n2\n7\n1\nr\n9\n0\n")
+        .write_all(b"7\n8\n4\nsocks5h://127.0.0.1:31088\n4\n2\n6\n1\nr\n8\n0\n0\n")
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
@@ -127,10 +127,9 @@ fn bundled_menu() {
         "常用设置（自动保存）",
         "[4] GitHub 代理",
         "[5] MirrorChyan CDK 管理",
-        "[6] 更新来源      GitHub",
-        "[7] 更新频道      正式版",
-        "[8] 下载线程      8",
-        "[9] 项目信息",
+        "[6] 更新频道      正式版",
+        "[7] 下载线程      4",
+        "[8] 项目信息",
         "项目 ID",
         "GitHub 代理   手动指定",
         "GitHub 代理   直连",
@@ -140,7 +139,7 @@ fn bundled_menu() {
         assert!(text.contains(word), "缺少 {word}")
     }
     assert!(!text.contains("更新设置") && !text.contains("MirrorChyan 管理"));
-    assert!(text.contains("MirrorChyan 优先") && !text.contains("整包更新"));
+    assert!(!text.contains("更新来源") && !text.contains("整包更新"));
     assert!(!text.contains("127.0.0.1:31088"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     let mut expected = String::from("MaaAshArmsUpdater v1.2.0");
@@ -183,13 +182,13 @@ fn run_menu(dir: &tempfile::TempDir, keys: &[u8], key: &str) -> (String, String)
 #[test]
 fn menu_startup_check() {
     let dir = menu_fixture();
-    let keys = b"9\n0\n8\n6\n1\n6\n2\n6\n2\n7\n1\n4\n2\nr\n0\n";
+    let keys = b"8\n0\n7\n6\n6\n1\n6\n2\n6\n2\n4\n2\nr\n0\n";
     let (text, error) = run_menu(&dir, keys, "private");
     let first = text.split_once("请选择操作").unwrap().0;
     assert!(first.contains("正在检查更新"));
     assert!(first.contains("最新版本    检查失败") && first.contains("按 1 重试"));
     assert!(first.contains("[1] 更新摘要") && !text.contains("[1] 检查更新"));
-    assert_eq!(text.matches("正在检查更新").count(), 6, "{text}");
+    assert_eq!(text.matches("正在检查更新").count(), 5, "{text}");
     assert!(!text.contains("正在查询 CDK") && !text.contains("下载并安装"));
     assert!(error.is_empty(), "{error}");
 }
@@ -198,9 +197,9 @@ fn menu_startup_check() {
 #[test]
 fn return_to_menu() {
     let dir = menu_fixture();
-    let (out, err) = run_menu(&dir, b"4\n0\n6\n0\n7\n0\n8\n0\n9\n0\n0\n", "");
+    let (out, err) = run_menu(&dir, b"4\n0\n6\n0\n7\n0\n8\n0\n0\n", "");
     assert!(err.is_empty(), "{err}");
-    assert_eq!(out.matches("[1] 更新摘要").count(), 6);
+    assert_eq!(out.matches("[1] 更新摘要").count(), 5);
     assert_eq!(out.matches("正在检查更新").count(), 1);
     assert!(out.contains("项目 ID") && out.contains("输入无凭据的代理地址"));
     assert!(!out.contains('\x1b'));
@@ -216,23 +215,18 @@ fn persistent_settings() {
         let (text, error) = run_menu(&dir, keys, "private");
         text + &error
     };
-    run(b"4\n0\n6\n0\n7\n0\n8\n0\n8\n33\n0\n");
+    run(b"4\n0\n6\n0\n7\n0\n8\n0\n7\n33\n0\n");
     assert!(!dir.path().join(".maa-updater").exists());
-    run(b"4\nhttp://127.0.0.1:10809\n6\n2\n7\n1\n8\n12\n0\n");
+    run(b"4\nhttp://127.0.0.1:10809\n6\n1\n7\n12\n0\n");
     let stored: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     assert_eq!(
         stored,
-        serde_json::json!({"proxy":"http://127.0.0.1:10809","source":"github","channel":"stable","threads":12})
+        serde_json::json!({"proxy":"http://127.0.0.1:10809","source":"auto","channel":"stable","threads":12})
     );
     assert!(!dir.path().join(".maa-updater/backup").exists());
     assert!(!dir.path().join(".maa-updater/credentials.dat").exists());
     let text = run(b"R\n0\n");
-    for word in [
-        "手动指定",
-        "更新来源      GitHub",
-        "更新频道      正式版",
-        "下载线程      12",
-    ] {
+    for word in ["手动指定", "更新频道      正式版", "下载线程      12"] {
         assert!(text.contains(word), "缺少 {word}");
     }
     let defaults = run(b"0\n");
@@ -247,6 +241,14 @@ fn persistent_settings() {
         assert!(output.contains("使用默认设置") && output.contains("下载线程      4"));
         assert_eq!(fs::read_to_string(&settings).unwrap(), invalid);
     }
+    fs::write(
+        &settings,
+        r#"{"proxy":"http://127.0.0.1:10809","source":"github","channel":"stable","threads":12}"#,
+    )
+    .unwrap();
+    run(b"0\n");
+    let migrated: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(migrated["source"], "auto");
 }
 
 /// 单独启动显示构建版本和放置说明，重定向和子命令保持非交互退出。
@@ -348,7 +350,7 @@ fn damaged_credentials() {
     fs::write(&file, b"private-corrupt").unwrap();
     let (text, error) = run_menu(&dir, b"6\n2\n0\n", "");
     assert!(error.contains("无法读取已保存的 CDK"));
-    assert!(text.contains("CDK 状态    未设置") && text.contains("更新来源      GitHub"));
+    assert!(text.contains("CDK 状态    未设置") && !text.contains("更新来源"));
     assert_eq!(fs::read(&file).unwrap(), b"private-corrupt");
     let (text, error) = run_menu(&dir, b"x\n0\n", "private");
     assert!(error.is_empty() && text.contains("CDK 状态    已设置（未验证）"));
@@ -434,7 +436,7 @@ fn client_ui_ignores_leftovers() {
     for name in ["MFAAvalonia.dll", "MXU-NOTICE", "MFAAvalonia.exe"] {
         fs::write(dir.path().join(name), b"leftover").unwrap();
     }
-    let (menu, _) = run_menu(&dir, b"9\n0\n", "");
+    let (menu, _) = run_menu(&dir, b"8\n0\n", "");
     assert!(menu.contains("客户端      未知 · Windows x64"));
     assert!(menu.contains("客户端 UI    未知"));
     assert!(menu.contains("MirrorChyan 状态    可用"));
@@ -486,13 +488,13 @@ fn resident_menu() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"9\n0\n").unwrap();
+    child.stdin.take().unwrap().write_all(b"8\n0\n").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8(out.stdout)
             .unwrap()
-            .matches("[9]")
+            .matches("[8]")
             .count(),
         2
     );
