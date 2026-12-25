@@ -439,6 +439,169 @@ fn startup_invalid_key_rechecks_anonymously() {
     assert!(requests[1].contains("current_version=v1.0.0-beta.110&cdk=&"));
 }
 
+/// 过期 CDK 返回 7001 后不再携带密钥，并可回退到匿名镜像检查。
+#[test]
+fn startup_expired_key_rechecks_anonymously() {
+    let (api, sent) = server(vec![
+        (403, "", json!({"code":7001,"msg":"hidden-key"})),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","release_note":"公开摘要"}}),
+        ),
+    ]);
+    let mut warnings = Vec::new();
+    let release = api
+        .check_for_startup(
+            &demo(),
+            Source::Auto,
+            Channel::Beta,
+            "hidden-key",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(release.tag, "v2");
+    assert_eq!(warnings[0].business_code, Some(7001));
+    assert_eq!(warnings[0].code, 11);
+    assert!(warnings.iter().all(|e| !e.message.contains("hidden-key")));
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("cdk=hidden-key"));
+    assert!(requests[1].contains("cdk=&"));
+}
+
+/// 无法解析 HTTP 响应时不回显 body，仍匿名重查再回退。
+#[test]
+fn startup_non_json_failure_rechecks_anonymously() {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let captured = sent.clone();
+    thread::spawn(move || {
+        for (status, body) in [
+            (403, "private response hidden-key"),
+            (200, r#"{"code":0,"data":{"version_name":"v2"}}"#),
+        ] {
+            let (mut conn, _) = socket.accept().unwrap();
+            let mut lines = BufReader::new(&conn).lines();
+            captured
+                .lock()
+                .unwrap()
+                .push(lines.next().unwrap().unwrap());
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let mut api = Provider::new(&Settings {
+        proxy: Some(String::new()),
+        ..Settings::default()
+    })
+    .unwrap();
+    api.github = base.clone();
+    api.mirror = base;
+    api.retry_delay = Duration::ZERO;
+    let mut warnings = Vec::new();
+    let release = api
+        .check_for_startup(
+            &demo(),
+            Source::Auto,
+            Channel::Beta,
+            "hidden-key",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(release.tag, "v2");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].http_status, Some(403));
+    assert!(!warnings[0].message.contains("hidden-key"));
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("cdk=hidden-key"));
+    assert!(requests[1].contains("cdk=&"));
+}
+
+/// 启动授权超时后仍匿名重查，不会把有 CDK 的请求重放到镜像。
+#[test]
+fn startup_timeout_rechecks_anonymously() {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let captured = sent.clone();
+    let server = thread::spawn(move || {
+        for (index, body) in [
+            r#"{"code":0,"data":{"version_name":"v2"}}"#,
+            r#"{"code":0,"data":{"version_name":"v2","release_note":"公开摘要"}}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut conn, _) = socket.accept().unwrap();
+            let mut lines = BufReader::new(&conn).lines();
+            captured
+                .lock()
+                .unwrap()
+                .push(lines.next().unwrap().unwrap());
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 Status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            if index == 0 {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(600));
+                    let _ = conn.write_all(response.as_bytes());
+                });
+            } else {
+                let _ = conn.write_all(response.as_bytes());
+            }
+        }
+    });
+    let mut api = Provider::new(&Settings {
+        proxy: Some(String::new()),
+        ..Settings::default()
+    })
+    .unwrap();
+    api.mirror = base;
+    api.github = "http://github.invalid".into();
+    api.retry_delay = Duration::ZERO;
+    api.mirror_client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let mut warnings = Vec::new();
+    let release = api
+        .check_for_startup(
+            &demo(),
+            Source::Auto,
+            Channel::Beta,
+            "hidden-key",
+            &mut warnings,
+        )
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(release.tag, "v2");
+    assert_eq!(release.source, Source::Mirrorchyan);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].message.contains("请求超时"));
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("cdk=hidden-key"));
+    assert!(requests[1].contains("cdk=&"));
+}
+
 /// MirrorChyan 认证和匿名查询都失败时回退到 GitHub 同一版本。
 #[test]
 fn startup_mirror_failures_fall_back_to_github() {

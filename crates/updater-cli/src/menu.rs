@@ -413,6 +413,16 @@ impl Latest {
     }
 }
 
+/// 用户主动查询后不再用迟到的启动状态覆盖 CDK 结果。
+fn apply_startup_cdk_status(latest: &mut Latest, session: &mut Session) {
+    if let Some(status) = latest.take_cdk_status()
+        && matches!(session.cdk, CdkStatus::Unchecked)
+    {
+        session.authorization_failed = matches!(status, CdkStatus::Failed(_));
+        session.cdk = status;
+    }
+}
+
 /// 慢请求完成后可反复查看同一结果，切换频道遇到旧版本时不提示升级。
 #[test]
 fn latest_status() {
@@ -435,6 +445,52 @@ fn latest_status() {
     latest.poll(Duration::ZERO);
     assert_eq!(latest.status("v2").unwrap(), "v2（已是最新）");
     assert_eq!(latest.status("v3").unwrap(), "v2（当前版本更高）");
+}
+
+/// 启动查询晚于手动 C 查询完成时，不能覆盖用户刚确认的 CDK 状态。
+#[test]
+fn late_startup_cdk_status_preserves_manual_result() {
+    let release = Release {
+        tag: "v2".into(),
+        prerelease: false,
+        notes: String::new(),
+        source: Source::Github,
+        assets: vec![],
+        expires: Some(2_000_000_000),
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut latest = Latest::Pending(rx);
+    tx.send((Ok(release), vec![], true)).unwrap();
+    drop(tx);
+    latest.poll(Duration::ZERO);
+
+    let mut session = Session {
+        key: "test-key".to_owned().into(),
+        cdk: CdkStatus::Failed("手动查询失败".into()),
+        authorization_failed: true,
+        ..Default::default()
+    };
+    apply_startup_cdk_status(&mut latest, &mut session);
+    assert!(matches!(session.cdk, CdkStatus::Failed(_)));
+    assert!(session.authorization_failed);
+
+    let (tx, rx) = mpsc::channel();
+    let mut latest = Latest::Pending(rx);
+    tx.send((Err(Error::new(11, "CDK 无效")), vec![], true))
+        .unwrap();
+    drop(tx);
+    latest.poll(Duration::ZERO);
+    let mut session = Session {
+        key: "test-key".to_owned().into(),
+        cdk: CdkStatus::Checked(Some(2_000_000_000)),
+        ..Default::default()
+    };
+    apply_startup_cdk_status(&mut latest, &mut session);
+    assert!(matches!(
+        session.cdk,
+        CdkStatus::Checked(Some(2_000_000_000))
+    ));
+    assert!(!session.authorization_failed);
 }
 
 /// 复用启动时的发布记录，只有用户指定版本时才允许降级。
@@ -507,10 +563,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
     let mut latest = Latest::check(&p, &session.settings, &session.key);
     loop {
         latest.poll(Duration::ZERO);
-        if let Some(status) = latest.take_cdk_status() {
-            session.authorization_failed = matches!(status, CdkStatus::Failed(_));
-            session.cdk = status;
-        }
+        apply_startup_cdk_status(&mut latest, &mut session);
         let s = &session.settings;
         let previous = (s.source, s.channel);
         let backup = match rollback::info(&p.root) {
@@ -562,10 +615,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
                 } else {
                     latest.poll(Duration::from_secs(3));
                 }
-                if let Some(status) = latest.take_cdk_status() {
-                    session.authorization_failed = matches!(status, CdkStatus::Failed(_));
-                    session.cdk = status;
-                }
+                apply_startup_cdk_status(&mut latest, &mut session);
                 match &latest {
                     Latest::Ready { release, .. } => update(&p, &mut session, Some(release)),
                     _ => Ok(()),
