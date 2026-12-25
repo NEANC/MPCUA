@@ -122,7 +122,7 @@ impl Provider {
         Ok(r)
     }
 
-    /// 用户单独确认后查询一次有效期，丢弃返回的下载地址。
+    /// 用户确认输入或手动刷新后查询一次有效期，丢弃返回的下载地址。
     pub fn check_cdk(&self, p: &Project, channel: Channel, key: &str) -> Result<Option<i64>> {
         if key.is_empty() {
             return Err(Error::new(11, "请先提供本次使用的 CDK"));

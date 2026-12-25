@@ -80,26 +80,40 @@ pub fn source(s: Source) -> &'static str {
     }
 }
 
-/// 转换秒时间戳为本地时间和剩余完整天数。
-pub fn expiry(until: Option<i64>) -> String {
+/// 同一时刻计算 CDK 状态和剩余天数，缺少有效时间戳时不推断有效性。
+pub fn cdk_expiry(until: Option<i64>) -> (&'static str, String) {
     let Some(time) = until
         .filter(|t| *t > 0)
         .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0))
     else {
-        return "未知".into();
+        return ("已查询（有效期未知）", "未知".into());
     };
     let left = time - Utc::now();
-    let state = if left.num_seconds() <= 0 {
-        "已过期".to_owned()
+    let (status, remaining) = if left <= chrono::Duration::zero() {
+        ("已过期", "已过期".to_owned())
     } else if left.num_days() == 0 {
-        "不足 1 天".to_owned()
+        ("有效", "不足 1 天".to_owned())
     } else {
-        format!("剩余 {} 天", left.num_days())
+        ("有效", format!("剩余 {} 天", left.num_days()))
     };
-    format!(
-        "{}（{state}）",
-        time.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
+    let local = time.with_timezone(&Local);
+    (
+        status,
+        format!("{}（{remaining}）", local.format("%Y-%m-%d %H:%M:%S")),
     )
+}
+
+/// 已查询但未返回有效期时，不误报有效或沿用上一次查询的时间。
+#[test]
+fn cdk_states() {
+    let now = Utc::now().timestamp();
+    let (status, until) = cdk_expiry(Some(now + 3600));
+    assert_eq!(status, "有效");
+    assert!(until.contains("不足 1 天"));
+    assert_eq!(cdk_expiry(Some(now)).0, "已过期");
+    for value in [None, Some(0), Some(-1), Some(i64::MAX)] {
+        assert_eq!(cdk_expiry(value), ("已查询（有效期未知）", "未知".into()));
+    }
 }
 
 /// 回退时保留上游错误供排查。

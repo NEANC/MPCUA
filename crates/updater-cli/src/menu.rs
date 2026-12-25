@@ -1,5 +1,5 @@
 use crate::{
-    actions::{self, Mode, Session},
+    actions::{self, CdkStatus, Mode, Session},
     output::*,
 };
 use std::io::{self, Write};
@@ -23,14 +23,25 @@ pub fn confirm(question: &str) -> Result<()> {
     }
 }
 
-/// 凭据必须从可关闭回显的终端读取。
+/// 用星号反馈输入进度，确认时只显示去除首尾空白后的字符数。
 pub fn read_key() -> Result<String> {
-    let key = rpassword::prompt_password("请输入本次使用的 CDK（留空取消） > ")
+    Mode::default()
+        .authorize()
+        .map_err(|_| Error::new(11, "请在交互终端输入 CDK"))?;
+    let config = rpassword::ConfigBuilder::new()
+        .password_feedback_mask('*')
+        .build();
+    let key = rpassword::prompt_password_with_config("请输入 CDK（回车确认，留空取消） > ", config)
         .map_err(|_| Error::new(11, "无法隐藏输入"))?;
-    if key.trim().is_empty() {
+    let key = key.trim();
+    if key.is_empty() {
         return Err(Error::new(130, "已取消输入"));
     }
-    Ok(key.trim().to_owned())
+    println!(
+        "已接收 CDK（{} 个字符，仅本次会话有效）",
+        key.chars().count()
+    );
+    Ok(key.to_owned())
 }
 
 /// 从终端读取一行，关闭输入时结束交互。
@@ -144,7 +155,7 @@ fn settings(s: &mut Settings) -> Result<()> {
     }
 }
 
-/// 只在用户选择并确认后查询有效期。
+/// 输入前说明额度影响，回车后查询一次。重新显示菜单时复用本次结果。
 fn mirror(p: &Project, session: &mut Session) -> Result<()> {
     loop {
         let (multi, platform) = match p.multiplatform {
@@ -152,39 +163,40 @@ fn mirror(p: &Project, session: &mut Session) -> Result<()> {
             Some(false) => ("否", "省略"),
             None => ("未知", "未知"),
         };
+        let (status, until) = session.cdk_info();
         println!(
-            "\n  资源标识    {}\n  多平台      {multi}\n  平台参数    {platform}\n  镜像状态    {}\n  CDK 状态    {}\n  有效期      {}\n\n  [1] 输入或更换 CDK\n  [2] 查询 CDK 有效期\n  [3] 清除当前 CDK\n  [0] 返回",
+            "\n  资源标识    {}\n  多平台      {multi}\n  平台参数    {platform}\n  镜像状态    {}\n  CDK 状态    {status}\n  有效期      {until}\n\n  [1] 输入或更换 CDK\n  [2] 查询 CDK 状态和有效期\n  [3] 清除当前 CDK\n  [0] 返回",
             p.rid.as_deref().unwrap_or("未声明"),
             p.mirror_status(),
-            if session.key.is_empty() {
-                "未设置"
-            } else {
-                "已设置（本次会话）"
-            },
-            session
-                .expires
-                .map(|t| expiry(Some(t)))
-                .unwrap_or_else(|| "尚未查询".to_string())
         );
         match ask("请选择操作")?.as_str() {
             "1" | "2" if !p.mirror_enabled => println!("{}", p.mirror_status()),
-            "1" => {
-                session.key = read_key()?;
-                session.expires = None
-            }
             "2" if session.key.is_empty() => println!("请先提供本次使用的 CDK"),
-            "2" => {
-                Mode::default().confirm("查询可能消耗一次当日下载额度，继续吗")?;
-                session.expires = Provider::new(&session.settings)?.check_cdk(
-                    p,
-                    session.settings.channel,
-                    &session.key,
-                )?;
-                println!("CDK 有效期    {}", expiry(session.expires))
+            choice @ ("1" | "2") => {
+                if choice == "1" {
+                    println!("回车后自动查询 CDK 状态，可能消耗一次当日下载额度。");
+                    match read_key() {
+                        Ok(key) => session.key = key,
+                        Err(e) => {
+                            eprintln!("提示 · {e}，CDK 保持不变");
+                            continue;
+                        }
+                    }
+                } else {
+                    Mode::default().confirm("查询可能消耗一次当日下载额度，继续吗")?;
+                }
+                println!("正在查询 CDK 状态...");
+                let settings = &session.settings;
+                session.cdk = match Provider::new(settings)
+                    .and_then(|api| api.check_cdk(p, settings.channel, &session.key))
+                {
+                    Ok(until) => CdkStatus::Checked(until),
+                    Err(e) => CdkStatus::Failed(e.message),
+                };
             }
             "3" => {
                 session.key.clear();
-                session.expires = None
+                session.cdk = CdkStatus::Unchecked
             }
             "0" => return Ok(()),
             _ => println!("请输入菜单编号"),
@@ -316,7 +328,7 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
         println!(
             "\n  MaaAshArmsUpdater v{}  ·  灰烬战线小助手整包更新\n\
              \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n\
-             \n  更新频道    {}\n  更新来源    {provider}\n  MirrorChyan {}\n  本地备份    {backup}\n\
+             \n  更新频道    {}\n  更新来源    {provider}\n  MirrorChyan {}\n  CDK 状态    {}\n  本地备份    {backup}\n\
              \n  [1] 检查更新\n  [2] 指定版本\n  [3] 回滚版本\n  [4] 更新设置\n  [5] MirrorChyan 管理\n  [6] 项目信息\n\n  [0] 退出\n\
              \n  更新前请退出 MaaAshArms。可在 [5] 输入本次使用的 CDK。\n",
             env!("CARGO_PKG_VERSION"),
@@ -324,7 +336,8 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
             p.current_version,
             directory(&p),
             channel(s.channel),
-            p.mirror_status()
+            p.mirror_status(),
+            session.cdk_info().0
         );
         let result = match ask("请选择操作")?.as_str() {
             "1" => update(&p, &mut session, false),

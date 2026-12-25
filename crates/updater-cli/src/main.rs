@@ -126,7 +126,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
             Session {
                 settings: s,
                 key,
-                expires: None,
+                ..Default::default()
             }
             .install(&p, &provider, release, mode, asset.as_deref(), warnings)?;
         }
@@ -148,7 +148,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
                 key = menu::read_key()?
             }
             let until = provider.check_cdk(&p, Channel::default(), &key)?;
-            let detail = expiry(until);
+            let (status, detail) = cdk_expiry(until);
             if until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp()) {
                 return Err(Error::new(11, detail));
             }
@@ -158,7 +158,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
                     json!({"status":"ok","expires":until,"description":detail,"error":null})
                 )
             } else {
-                println!("CDK 有效期    {detail}")
+                println!("CDK 状态      {status}\nCDK 有效期    {detail}")
             }
         }
     }

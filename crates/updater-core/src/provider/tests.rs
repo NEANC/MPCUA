@@ -169,6 +169,31 @@ fn authorized_metadata() {
     assert!(!format!("{ready:?}").contains("private"));
 }
 
+/// 状态查询各发一次，允许没有有效期，忽略下载链接和服务端原文。
+#[test]
+fn cdk_lookup() {
+    let (api, sent) = server(vec![
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"cdk_expired_time":2000000000,"url":"https://example.org/private"}}),
+        ),
+        (200, "", json!({"code":0,"data":{}})),
+        (403, "", json!({"code":7002,"msg":"private"})),
+    ]);
+    let check = || api.check_cdk(&demo(), Channel::Beta, "private");
+    assert_eq!(check().unwrap(), Some(2000000000));
+    assert_eq!(check().unwrap(), None);
+    let err = check().unwrap_err();
+    assert!(err.message.contains("CDK 无效") && !err.message.contains("private"));
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert!(
+        sent.iter()
+            .all(|line| line.contains("channel=beta") && line.contains("cdk=private"))
+    );
+}
+
 /// 手动省略 v 前缀时，仅在原标签不存在后尝试同版本前缀。
 #[test]
 fn short_tag() {

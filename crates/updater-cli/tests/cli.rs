@@ -118,6 +118,35 @@ fn bundled_menu() {
     );
 }
 
+/// 环境变量只提供会话凭据，查看和清除 CDK 不应触发查询或显示明文。
+#[test]
+fn cdk_menu() {
+    use std::{io::Write, process::Stdio};
+    let dir = fixture(true);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
+        .arg("-p")
+        .arg(dir.path())
+        .env("MAAASHARMS_MIRRORCHYAN_CDK", "private")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"5\n3\n0\n0\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("CDK 状态    已设置（未验证）"));
+    assert!(text.contains("CDK 状态    未设置"));
+    assert!(!text.contains("正在查询") && !text.contains("private"));
+}
+
 /// 未配置镜像时明确返回来源错误，额度查询必须先得到授权。
 #[test]
 fn readonly_commands() {

@@ -12,7 +12,15 @@ use updater_core::{
 pub struct Session {
     pub settings: Settings,
     pub key: String,
-    pub expires: Option<i64>,
+    pub cdk: CdkStatus,
+}
+
+#[derive(Default)]
+pub enum CdkStatus {
+    #[default]
+    Unchecked,
+    Checked(Option<i64>),
+    Failed(String),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -73,6 +81,16 @@ pub fn checked(
 }
 
 impl Session {
+    /// 每次显示时重新判断时间，查询失败后不再展示旧 CDK 的有效期。
+    pub fn cdk_info(&self) -> (&str, String) {
+        match &self.cdk {
+            _ if self.key.is_empty() => ("未设置", "—".into()),
+            CdkStatus::Unchecked => ("已设置（未验证）", "尚未查询".into()),
+            CdkStatus::Failed(reason) => (reason, "未知".into()),
+            CdkStatus::Checked(until) => cdk_expiry(*until),
+        }
+    }
+
     /// 先确认是否申请付费链接，再确认实际来源和安装目录。
     pub fn install(
         &mut self,
@@ -92,14 +110,22 @@ impl Session {
                 r.tag
             ))?;
         }
-        let r = provider.resolve(p, r, s.source, s.channel, &self.key, &mut warnings)?;
+        let resolved = provider.resolve(p, r, s.source, s.channel, &self.key, &mut warnings);
+        if let Some(e) = warnings
+            .iter()
+            .chain(resolved.as_ref().err())
+            .find(|e| e.code == 11)
+        {
+            self.cdk = CdkStatus::Failed(e.message.clone());
+        }
+        let r = resolved?;
         if !mode.machine {
             print_warnings(&warnings)
         }
         if r.source == Source::Mirrorchyan {
-            self.expires = r.expires;
+            self.cdk = CdkStatus::Checked(r.expires);
             if !mode.machine {
-                println!("CDK 有效期    {}", expiry(self.expires))
+                println!("CDK 有效期    {}", cdk_expiry(r.expires).1)
             }
         }
         let chosen = if !mode.yes && name.is_none() && r.assets.len() > 1 {
@@ -157,7 +183,7 @@ impl Session {
                 json!({"status":"updated","project":p.project,"current_version":actual.current_version,
                 "target_version":r.tag,"backup_version":p.current_version,"downgrade":downgrade,
                 "channel":s.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
-                "expiry":r.expires.map(|t|expiry(Some(t))),"warnings":warnings,"error":null})
+                "expiry":r.expires.map(|t|cdk_expiry(Some(t)).1),"warnings":warnings,"error":null})
             );
         } else {
             println!(
