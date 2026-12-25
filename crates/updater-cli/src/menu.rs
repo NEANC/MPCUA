@@ -161,13 +161,13 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
     Ok(())
 }
 
-/// 输入或主动查询时直连一次，主菜单复用本次结果。
+/// 输入或主动查询时按镜像最新版本查有效期，主菜单复用结果。
 fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
     if !p.mirror_enabled {
         return Err(Error::new(4, p.mirror_status()));
     }
     if enter {
-        println!("回车后自动查询 CDK 状态，可能消耗一次当日下载额度。");
+        println!("回车后按 MirrorChyan 最新版本查询 CDK 状态。");
         #[cfg(windows)]
         println!("验证成功后自动加密保存到本机，按 X 可清除。");
         match read_key() {
@@ -185,7 +185,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
             println!("请先提供本次使用的 CDK");
             return Ok(());
         }
-        Mode::default().confirm("查询可能消耗一次当日下载额度，继续吗")?;
+        Mode::default().confirm("按 MirrorChyan 最新版本查询 CDK 状态，继续吗")?;
     }
     println!("正在查询 CDK 状态...");
     let settings = &session.settings;
