@@ -3,6 +3,8 @@ mod args;
 use actions::{Mode, Session, checked};
 mod menu;
 mod output;
+#[cfg(windows)]
+mod startup_key;
 use args::{Args, Cdk, Command};
 use clap::Parser;
 use output::*;
@@ -195,7 +197,13 @@ fn startup_error(error: &Error) {
     }
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
         println!("\n按任意键退出......");
-        let _ = console::Term::stdout().read_key();
+        #[cfg(windows)]
+        let pressed = startup_key::wait();
+        #[cfg(not(windows))]
+        let pressed = console::Term::stdout().read_key();
+        if pressed.is_err() {
+            let _ = menu::ask("无法读取按键，请按回车键退出");
+        }
     }
 }
 
