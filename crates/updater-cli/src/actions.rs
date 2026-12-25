@@ -170,7 +170,7 @@ impl Session {
                     }
                 )
             }
-            let n = menu::ask("请选择发行包，0 返回")?;
+            let n = menu::submenu("请选择发行包，0 返回")?;
             if n == "0" {
                 return Err(Error::new(130, "操作已取消"));
             }

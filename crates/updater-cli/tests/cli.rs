@@ -183,7 +183,7 @@ fn run_menu(dir: &tempfile::TempDir, keys: &[u8], key: &str) -> (String, String)
 #[test]
 fn menu_startup_check() {
     let dir = menu_fixture();
-    let keys = b"9\n8\n6\n1\n6\n2\n6\n2\n7\n1\n4\n2\nr\n0\n";
+    let keys = b"9\n0\n8\n6\n1\n6\n2\n6\n2\n7\n1\n4\n2\nr\n0\n";
     let (text, error) = run_menu(&dir, keys, "private");
     let first = text.split_once("请选择操作").unwrap().0;
     assert!(first.contains("正在检查更新"));
@@ -192,6 +192,19 @@ fn menu_startup_check() {
     assert_eq!(text.matches("正在检查更新").count(), 6, "{text}");
     assert!(!text.contains("正在查询 CDK") && !text.contains("下载并安装"));
     assert!(error.is_empty(), "{error}");
+}
+
+/// 退出子菜单后重绘主菜单，重定向输出保留记录且不插入清屏控制字符。
+#[test]
+fn return_to_menu() {
+    let dir = menu_fixture();
+    let (out, err) = run_menu(&dir, b"4\n0\n6\n0\n7\n0\n8\n0\n9\n0\n0\n", "");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(out.matches("[1] 更新摘要").count(), 6);
+    assert_eq!(out.matches("正在检查更新").count(), 1);
+    assert!(out.contains("项目 ID") && out.contains("输入无凭据的代理地址"));
+    assert!(!out.contains('\x1b'));
+    assert!(!dir.path().join(".maa-updater").exists());
 }
 
 /// 菜单设置跨进程生效，环境密钥不落盘，重置和无效配置都能回到默认值。

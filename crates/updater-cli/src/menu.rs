@@ -3,7 +3,7 @@ use crate::{
     output::*,
 };
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     sync::mpsc::{self, RecvTimeoutError},
     time::Duration,
 };
@@ -67,6 +67,17 @@ pub fn ask(prompt: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
+/// 只在用户明确返回时清理交互窗口，保留脚本输出和主菜单退出前的记录。
+pub fn submenu(prompt: &str) -> Result<String> {
+    let choice = ask(prompt)?;
+    if choice == "0" && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        console::Term::stdout()
+            .clear_screen()
+            .map_err(|_| Error::new(1, "无法清理终端窗口"))?;
+    }
+    Ok(choice)
+}
+
 /// 展示本地项目识别依据。
 pub fn info(p: &Project) {
     let (multi, platform) = match p.multiplatform {
@@ -108,7 +119,7 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
     match choice {
         "4" => {
             println!("GitHub 代理示例  http://127.0.0.1:10809 或 socks5://127.0.0.1:10809");
-            let input = ask("输入无凭据的代理地址，或 [1] 跟随系统环境  [2] 直连  [0] 返回")?;
+            let input = submenu("输入无凭据的代理地址，或 [1] 跟随系统环境  [2] 直连  [0] 返回")?;
             s.proxy = match input.as_str() {
                 "0" | "" => return Ok(()),
                 "1" => None,
@@ -120,7 +131,8 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
             };
         }
         "6" => {
-            s.source = match ask("[1] 自动  [2] GitHub  [3] MirrorChyan  [0] 返回")?.as_str() {
+            s.source = match submenu("[1] 自动  [2] GitHub  [3] MirrorChyan  [0] 返回")?.as_str()
+            {
                 "1" => Source::Auto,
                 "2" => Source::Github,
                 "3" => Source::Mirrorchyan,
@@ -128,14 +140,14 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
             }
         }
         "7" => {
-            s.channel = match ask("[1] 正式版  [2] Beta  [3] Alpha  [0] 返回")?.as_str() {
+            s.channel = match submenu("[1] 正式版  [2] Beta  [3] Alpha  [0] 返回")?.as_str() {
                 "1" => Channel::Stable,
                 "2" => Channel::Beta,
                 "3" => Channel::Alpha,
                 _ => return Ok(()),
             }
         }
-        "8" => match ask("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
+        "8" => match submenu("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
             Ok(n @ 1..=32) => s.threads = n,
             Ok(0) => return Ok(()),
             _ => return Err(Error::new(2, "请填写 1～32 之间的整数")),
@@ -214,7 +226,7 @@ fn rollback_menu(p: &Project) -> Result<()> {
         "\n  当前版本    {}\n  备份版本    {}\n  备份时间    {time}\n\n  [1] 回滚程序，保留当前配置\n  [2] 回滚程序及备份时的配置\n  [0] 返回",
         p.current_version, backup.version
     );
-    match ask("请选择操作")?.as_str() {
+    match submenu("请选择操作")?.as_str() {
         "1" => actions::restore(p, false, Mode::default()),
         "2" => actions::restore(p, true, Mode::default()),
         _ => Ok(()),
@@ -271,10 +283,10 @@ fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
     let mut page = 1;
     loop {
         let rows = provider.versions(p, page)?;
-        println!("\n  第 {page} 页    版本                      类型    状态");
-        versions(p, &rows, page);
         loop {
-            let input = ask("[N] 下一页  [P] 上一页  [T] 手动输入版本号  [0] 返回")?;
+            println!("\n  第 {page} 页    版本                      类型    状态");
+            versions(p, &rows, page);
+            let input = submenu("[N] 下一页  [P] 上一页  [T] 手动输入版本号  [0] 返回")?;
             match input.to_ascii_lowercase().as_str() {
                 "n" if !rows.is_empty() => {
                     page += 1;
@@ -285,7 +297,7 @@ fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
                     break;
                 }
                 "t" => {
-                    let tag = ask("请输入版本号，0 返回")?;
+                    let tag = submenu("请输入版本号，0 返回")?;
                     if tag != "0" {
                         return provider.by_tag(p, &tag).map(Some);
                     }
@@ -408,7 +420,7 @@ fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Resul
         "[2] 查看完整更新日志  [0] 返回"
     };
     loop {
-        match ask(prompt)?.as_str() {
+        match submenu(prompt)?.as_str() {
             "1" if available => {
                 return session.install(p, &provider, r, Mode::default(), None, vec![]);
             }
@@ -518,6 +530,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             "x" => clear_cdk(&p, &mut session),
             "9" => {
                 info(&p);
+                submenu("[0] 返回")?;
                 Ok(())
             }
             "0" => return Ok(()),
