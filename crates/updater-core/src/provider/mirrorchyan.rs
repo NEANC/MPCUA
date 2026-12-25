@@ -36,7 +36,7 @@ pub(crate) fn failure(status: u16, code: Option<i64>) -> Error {
 
 impl Provider {
     /// 查询和授权共享接口，禁止重定向和重复申请签名链接。
-    fn mirror_get(&self, p: &Project, channel: Channel, key: &str) -> Result<Value> {
+    fn mirror_get(&self, p: &Project, channel: Channel, current: &str, key: &str) -> Result<Value> {
         if !p.mirror_enabled {
             return Err(Error::new(4, p.mirror_status()));
         }
@@ -44,18 +44,13 @@ impl Provider {
             .rid
             .as_deref()
             .ok_or_else(|| Error::new(4, "项目未声明镜像资源"))?;
-        let current = if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
-            format!("v{}", p.current_version.trim_start_matches(['v', 'V']))
-        } else {
-            String::new()
-        };
         let mut request = self
             .mirror_client
             .get(format!("{}/api/resources/{rid}/latest", self.mirror))
             .query(&[
                 ("user_agent", "MaaAshArmsUpdater"),
                 ("channel", channel.name()),
-                ("current_version", current.as_str()),
+                ("current_version", current),
                 ("cdk", key),
             ]);
         if p.multiplatform == Some(true) {
@@ -87,7 +82,12 @@ impl Provider {
         channel: Channel,
         key: &str,
     ) -> Result<Release> {
-        let data = self.mirror_get(p, channel, key)?;
+        let current = if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
+            format!("v{}", p.current_version.trim_start_matches(['v', 'V']))
+        } else {
+            String::new()
+        };
+        let data = self.mirror_get(p, channel, &current, key)?;
         let tag = remote_tag(data["version_name"].as_str().unwrap_or_default())?;
         let mut r = Release {
             prerelease: !version::parse(&tag)?.pre.is_empty(),
@@ -141,11 +141,13 @@ impl Provider {
         Ok(r)
     }
 
-    /// 用户确认输入或手动刷新后查询一次有效期，丢弃返回的下载地址。
+    /// 先匿名取最新标签，再按同版本查有效期，避免旧版用户顺带申请下载地址。
     pub fn check_cdk(&self, p: &Project, channel: Channel, key: &str) -> Result<Option<i64>> {
         if key.is_empty() {
             return Err(Error::new(11, "请先提供本次使用的 CDK"));
         }
-        Ok(self.mirror_get(p, channel, key)?["cdk_expired_time"].as_i64())
+        let latest = self.mirror_release(p, channel, "")?;
+        let data = self.mirror_get(p, channel, &latest.tag, key)?;
+        Ok(data["cdk_expired_time"].as_i64())
     }
 }

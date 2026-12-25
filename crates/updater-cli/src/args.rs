@@ -124,7 +124,7 @@ pub enum Command {
 }
 #[derive(Subcommand)]
 pub enum Cdk {
-    /// 直连 MirrorChyan 查询有效期，可能消耗一次下载额度
+    /// 按 MirrorChyan 最新版本查询 CDK 有效期
     Check {
         /// 授权本次查询
         #[arg(short = 'y', long)]

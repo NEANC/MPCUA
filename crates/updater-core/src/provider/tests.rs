@@ -231,6 +231,7 @@ fn authorized_check_once() {
 fn github_proxy_routing() {
     let (mirror, mirror_calls) = server(vec![
         (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
         (
             200,
             "",
@@ -259,10 +260,11 @@ fn github_proxy_routing() {
     api.check_cdk(&p, Channel::Beta, "private").unwrap();
     let github = github_calls.lock().unwrap();
     let mirror = mirror_calls.lock().unwrap();
-    assert_eq!((github.len(), mirror.len()), (2, 2));
+    assert_eq!((github.len(), mirror.len()), (2, 3));
     assert!(github[0].contains("github.invalid/repos/org/demo/releases/tags/v2"));
     assert!(github[1].contains("github.invalid/repos/org/demo/releases?"));
-    assert!(mirror[1].starts_with("GET /api/resources/") && mirror[1].contains("cdk=private"));
+    assert!(mirror[1].contains("cdk=&"));
+    assert!(mirror[2].starts_with("GET /api/resources/") && mirror[2].contains("cdk=private"));
     assert!(warnings.is_empty());
 }
 
@@ -330,29 +332,51 @@ fn authorized_metadata() {
     assert!(!format!("{ready:?}").contains("private"));
 }
 
-/// 状态查询各发一次，允许没有有效期，忽略下载链接和服务端原文。
+/// 旧版查询状态先匿名获取镜像原标签，带密钥的请求只检查同版本。
 #[test]
 fn cdk_lookup() {
+    let mut project = demo();
+    project.entry = Some(crate::project::ASH_ARMS_ENTRY);
+    project.current_version = "v1.0.0-beta.110".into();
+    let latest = json!({"code":0,"data":{"version_name":"v1.0.0-beta.113"}});
     let (api, sent) = server(vec![
+        (200, "", latest.clone()),
         (
             200,
             "",
-            json!({"code":0,"data":{"cdk_expired_time":2000000000,"url":"https://example.org/private"}}),
+            json!({"code":0,"data":{"version_name":"v1.0.0-beta.113","cdk_expired_time":2000000000}}),
         ),
-        (200, "", json!({"code":0,"data":{}})),
+        (200, "", latest.clone()),
+        (200, "", latest.clone()),
+        (200, "", latest),
         (403, "", json!({"code":7002,"msg":"private"})),
     ]);
-    let check = || api.check_cdk(&demo(), Channel::Beta, "private");
+    let check = || api.check_cdk(&project, Channel::Beta, "private");
     assert_eq!(check().unwrap(), Some(2000000000));
     assert_eq!(check().unwrap(), None);
     let err = check().unwrap_err();
     assert!(err.message.contains("CDK 无效") && !err.message.contains("private"));
     let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 3);
-    assert!(
-        sent.iter()
-            .all(|line| line.contains("channel=beta") && line.contains("cdk=private"))
-    );
+    assert_eq!(sent.len(), 6);
+    for pair in sent.chunks_exact(2) {
+        assert!(pair[0].contains("current_version=v1.0.0-beta.110&cdk=&"));
+        assert!(pair[1].contains("current_version=v1.0.0-beta.113&cdk=private&"));
+        assert!(pair.iter().all(|line| line.contains("channel=beta")
+            && line.contains("os=windows&arch=amd64")
+            && line.contains("/latest?")));
+    }
+}
+
+/// 无法确认最新版本时不发送密钥，也不回退到本地旧版本申请下载。
+#[test]
+fn cdk_requires_latest() {
+    for data in [json!({}), json!({"version_name":"v2-alpha.1"})] {
+        let (api, sent) = server(vec![(200, "", json!({"code":0,"data":data}))]);
+        assert!(api.check_cdk(&demo(), Channel::Beta, "private").is_err());
+        let calls = sent.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("cdk=&") && !calls[0].contains("private"));
+    }
 }
 
 /// 手动省略 v 前缀时，仅在原标签不存在后尝试同版本前缀。

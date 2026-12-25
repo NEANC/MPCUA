@@ -159,7 +159,7 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
         }
         Some(Command::Cdk(Cdk::Check { yes })) => {
             let provider = Provider::new(&Default::default())?;
-            Mode { machine, yes }.confirm("查询可能消耗一次当日下载额度，继续吗")?;
+            Mode { machine, yes }.confirm("按 MirrorChyan 最新版本查询 CDK 状态，继续吗")?;
             if key.is_empty() && !machine && !yes {
                 key = menu::read_key()?
             }

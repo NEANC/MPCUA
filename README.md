@@ -57,7 +57,11 @@
 
 菜单检查和 `check` 使用空 CDK。用户确认下载后才申请一次链接。给 `update --yes` 提供 CDK 时，一次请求即可获取版本与可用的下载链接。自动模式下，镜像检查失败且尚未选定版本时通过 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases) 查版本。已选定版本后，缺少 CDK、镜像未提供链接或授权失败只尝试同标签的 GitHub 全量包。校验失败立即停止。
 
-按 `5` 输入 CDK 时每个字符显示为 `*`，回车后显示接收的字符数并自动查询一次状态和有效期，留空回车取消。**输入后自动查询、按 `C` 手动查询和申请下载链接都可能消耗当日下载额度。** 返回主菜单不会重复查询。错误码见 [MirrorChyan 文档](https://github.com/MirrorChyan/docs/blob/main/ErrorCode.md)。
+按 `5` 输入 CDK 时每个字符显示为 `*`，回车后显示接收的字符数并自动查询状态和有效期，留空回车取消。返回主菜单不会重复查询。错误码见 [MirrorChyan 文档](https://github.com/MirrorChyan/docs/blob/main/ErrorCode.md)。
+
+输入后自动查询、按 `C` 手动查询和 `cdk check` 都先用空 CDK 向 MirrorChyan 获取最新版本，再把该版本原样作为 `current_version`，携带 CDK 查询同一频道和平台。第一步失败就停止，不发送 CDK。第二步未返回 `cdk_expired_time` 时显示“未知”，不会为获取有效期而重试下载授权。
+
+按[官方说明](https://github.com/MirrorChyan/docs/blob/main/Integration.md#下载与安装)，单纯检查版本不扣次数，申请下载地址会扣次数。若两次请求之间恰好发布了新版本，服务端仍可能返回下载地址并扣次。实际安装时仍用本地版本申请下载。
 
 ### CDK 保存与清除
 
