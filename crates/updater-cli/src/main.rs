@@ -19,6 +19,8 @@ use updater_core::{
 };
 use zeroize::Zeroizing;
 
+const VERSION: &str = env!("UPDATER_VERSION");
+
 /// 提取一次环境凭据。只在 main 起始处、创建线程和子进程之前调用。
 fn take_key() -> Zeroizing<String> {
     const NAME: &str = "MAAASHARMS_MIRRORCHYAN_CDK";

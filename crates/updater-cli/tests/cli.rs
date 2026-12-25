@@ -131,11 +131,19 @@ fn bundled_menu() {
     assert!(text.contains("MirrorChyan 优先") && !text.contains("整包更新"));
     assert!(!text.contains("127.0.0.1:31088"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    let mut expected = String::from("MaaAshArmsUpdater v1.2.0");
+    if let Ok(git) = Command::new("git")
+        .args(["log", "-1", "--format=%h", "--abbrev=7"])
+        .output()
+        && git.status.success()
+    {
+        expected.push(' ');
+        expected.push_str(String::from_utf8_lossy(&git.stdout).trim());
+    }
     let version = Command::new(exe).arg("--version").output().unwrap();
-    assert_eq!(
-        String::from_utf8(version.stdout).unwrap().trim(),
-        "MaaAshArmsUpdater 1.0.0"
-    );
+    assert!(version.status.success());
+    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), expected);
+    assert!(text.contains(&format!("{expected}  ·  灰烬战线小助手更新器")));
 }
 
 /// 启动独立菜单进程，只使用测试指定的环境变量，绝不继承真实 CDK。

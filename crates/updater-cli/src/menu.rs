@@ -386,14 +386,14 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             CdkStorage::Saved => "已加密保存（当前用户）",
         };
         println!(
-            "\n  MaaAshArmsUpdater v{}  ·  灰烬战线小助手更新器\n\
+            "\n  MaaAshArmsUpdater {}  ·  灰烬战线小助手更新器\n\
              \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
              \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
              \n  [1] 检查更新    [2] 指定版本    [3] 回滚版本\n\
              \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
              \n  [9] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
              \n  更新前请退出 MaaAshArms。\n",
-            env!("CARGO_PKG_VERSION"),
+            crate::VERSION,
             p.label,
             p.current_version,
             directory(&p),

@@ -8,7 +8,7 @@ use updater_core::{
 #[derive(Parser)]
 #[command(
     name = "MaaAshArmsUpdater",
-    version,
+    version = crate::VERSION,
     about = "灰烬战线小助手 Windows x64 更新器 · MirrorChyan 支持增量和全量，GitHub 使用全量包"
 )]
 pub struct Args {
