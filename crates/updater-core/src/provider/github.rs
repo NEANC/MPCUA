@@ -154,6 +154,7 @@ fn release(value: &Value, repo: &str) -> Result<Release> {
         };
         assets.push(Asset {
             name: name.to_owned(),
+            incremental_from: None,
             size: a["size"].as_u64(),
             sha256: hash,
             url: url.to_owned(),

@@ -72,11 +72,15 @@ pub fn linked(meta: &fs::Metadata) -> bool {
 impl Project {
     /// 仅检查本地元数据及入口，永不加载项目 DLL 或启动客户端。
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with_interface(root, &root.join("interface.json"))
+    }
+
+    /// 增量包可省略未变的入口，写入前用现有客户端核对暂存的项目声明。
+    pub(crate) fn load_with_interface(root: &Path, path: &Path) -> Result<Self> {
         let dir = root
             .canonicalize()
             .map_err(|_| Error::new(3, "项目目录不存在或无法访问"))?;
-        let path = dir.join("interface.json");
-        let meta = fs::symlink_metadata(&path).map_err(|_| {
+        let meta = fs::symlink_metadata(path).map_err(|_| {
             Error::new(
                 3,
                 "找不到同目录的 interface.json，请使用 --project 指定项目目录",

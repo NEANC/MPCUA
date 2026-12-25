@@ -69,6 +69,7 @@ fn ash_arms_sources() {
         name, "MaaAshArms-win-aarch64-v1.0.0-beta.112.zip",
         "MaaAshArms-win-x86_64-v1.0.0-beta.111.zip", "Other-win-x86_64-v1.0.0-beta.112.zip",
         "MaaAshArms-win-x86_64-v1.0.0-beta.112-PiCLI.zip",
+        "MaaAshArms-win-x86_64-v1.0.0-beta.112-incremental.zip",
     ].map(|n| json!({"name":n,"browser_download_url":format!("https://github.com/{n}"),"digest":format!("sha256:{}","b".repeat(64))}));
     let (api, sent) = server(vec![
         (200, "", json!({"code":0,"data":{"version_name":tag}})),
@@ -88,6 +89,8 @@ fn ash_arms_sources() {
         .resolve(&project, r, Source::Auto, channel, "", &mut warnings)
         .unwrap();
     assert_eq!(r.select(None).unwrap().name, name);
+    assert_eq!(r.source, Source::Github);
+    assert!(!r.select(None).unwrap().is_incremental());
     let requests = sent.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for part in [
@@ -96,6 +99,7 @@ fn ash_arms_sources() {
         "os=windows",
         "arch=amd64",
         "channel=beta",
+        "current_version=v1.0",
     ] {
         assert!(requests[0].contains(part), "{part}");
     }
@@ -103,6 +107,123 @@ fn ash_arms_sources() {
         requests[1]
             .contains("/repos/melancholyFishAndWater/MaaAshArms/releases/tags/v1.0.0-beta.112 ")
     );
+}
+
+/// 授权响应决定包型，检查和下载各请求一次，拒绝错误平台和未知包型。
+#[test]
+fn mirror_zip_types() {
+    let mut p = demo();
+    p.entry = Some(crate::project::ASH_ARMS_ENTRY);
+    p.rid = Some("MaaAshArms".into());
+    p.current_version = "v1.0.0-beta.112".into();
+    let tag = "v1.0.0-beta.113";
+    for (kind, arch, accepted) in [
+        ("incremental", "amd64", true),
+        ("full", "amd64", true),
+        ("incremental", "arm64", false),
+        ("unknown", "amd64", false),
+    ] {
+        let (api, calls) = server(vec![
+            (200, "", json!({"code":0,"data":{"version_name":tag}})),
+            (
+                200,
+                "",
+                json!({"code":0,"data":{
+                    "version_name":tag,"os":"windows","arch":arch,"update_type":kind,
+                    "url":"https://example.org/download?token=private","sha256":"a".repeat(64),"filesize":1024
+                }}),
+            ),
+        ]);
+        let mut warnings = vec![];
+        let r = api
+            .check(&p, Source::Auto, Channel::Beta, &mut warnings)
+            .unwrap();
+        let result = api.resolve(&p, r, Source::Auto, Channel::Beta, "private", &mut warnings);
+        if accepted {
+            let authorized = result.unwrap();
+            assert_eq!(authorized.source, Source::Mirrorchyan);
+            assert_eq!(authorized.select(None).unwrap().size, Some(1024));
+            assert_eq!(
+                authorized.select(None).unwrap().is_incremental(),
+                kind == "incremental"
+            );
+            assert!(
+                !serde_json::to_string(&authorized)
+                    .unwrap()
+                    .contains("private")
+            );
+        } else {
+            assert_eq!(result.unwrap_err().code, 7);
+        }
+        assert!(warnings.is_empty());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.contains("current_version=v1.0.0-beta.112"))
+        );
+        assert!(calls[0].contains("cdk=&") && calls[1].contains("cdk=private"));
+    }
+}
+
+/// 未提供下载地址时，自动模式只取已选标签的 GitHub 发行包。
+#[test]
+fn authorized_without_url() {
+    let (api, requests) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (
+            200,
+            "",
+            json!({"tag_name":"v2","assets":[{"name":"Demo-win-x64.zip","browser_download_url":"https://github.com/full"}]}),
+        ),
+    ]);
+    let mut warnings = vec![];
+    let r = api
+        .check(&demo(), Source::Auto, Channel::Beta, &mut warnings)
+        .unwrap();
+    let ready = api
+        .resolve(
+            &demo(),
+            r,
+            Source::Auto,
+            Channel::Beta,
+            "private",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(ready.source, Source::Github);
+    assert_eq!(ready.select(None).unwrap().name, "Demo-win-x64.zip");
+    assert!(requests.lock().unwrap()[2].contains("/tags/v2 "));
+}
+
+/// 已授权的命令行更新只请求一次 latest，最新版本没有地址也能正常结束。
+#[test]
+fn authorized_check_once() {
+    for tag in ["v1", "v2"] {
+        let mut data = json!({"version_name":tag});
+        if tag == "v2" {
+            data["url"] = json!("https://example.org/package");
+            data["sha256"] = json!("b".repeat(64));
+            data["update_type"] = json!("full");
+        }
+        let (api, calls) = server(vec![(200, "", json!({"code":0, "data":data}))]);
+        let mut w = vec![];
+        let s = Source::Mirrorchyan;
+        let c = Channel::Beta;
+        let row = api
+            .check_with_key(&demo(), s, c, "private", &mut w)
+            .unwrap();
+        assert_eq!(row.tag, tag);
+        if tag == "v2" {
+            let ready = api.resolve(&demo(), row, s, c, "private", &mut w).unwrap();
+            assert!(!ready.select(None).unwrap().is_incremental());
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("cdk=private"));
+    }
 }
 
 /// 镜像查询和 CDK 直连，按标签回退与手动浏览共用 GitHub 代理。

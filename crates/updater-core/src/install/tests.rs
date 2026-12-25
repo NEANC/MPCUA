@@ -18,6 +18,7 @@ fn running_updater() {
                 &p,
                 "v2",
                 vec!["MaaUpdater.exe".into(), "interface.json".into()],
+                None,
                 &|_| {},
             )
             .unwrap();
@@ -46,6 +47,236 @@ fn running_updater() {
 use super::*;
 use crate::package::tests::pe;
 use crate::rollback;
+
+/// 构造一份带本地资源、旧目录和可回滚配置的桌面版安装。
+fn ash_fixture() -> tempfile::TempDir {
+    let d = fixture();
+    let root = d.path();
+    for name in [
+        "MaaAshArms.exe",
+        "maafw/MaaFramework.dll",
+        "python/python.exe",
+    ] {
+        let file = root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, pe(0x8664)).unwrap();
+    }
+    fs::write(root.join("interface.json"), ash_pi(1)).unwrap();
+    for name in [
+        "agent/main.py",
+        "agent/custom.py",
+        "resource/keep",
+        "resource/old/sub/item",
+        "local/save",
+        "logs/keep",
+        "debug/keep",
+        "MaaAshArmsUpdater.exe",
+    ] {
+        let file = root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "old").unwrap();
+    }
+    d
+}
+
+/// 测试包与本地副本使用相同的项目和镜像声明。
+fn ash_pi(v: u8) -> String {
+    format!(
+        r#"{{"name":"MaaAshArms","interface_version":2,"version":"v{v}","github":"melancholyFishAndWater/MaaAshArms","mirrorchyan_rid":"MaaAshArms","mirrorchyan_multiplatform":true}}"#
+    )
+}
+
+/// 仅用本地 ZIP 替代下载的字节，执行真实摘要校验、解包和安装。
+fn apply_delta(
+    root: &Path,
+    changes: serde_json::Value,
+    base: &str,
+    notify: &impl Fn(Event),
+) -> Result<()> {
+    use std::io::Write;
+    let p = Project::load(root)?;
+    let store = Store::open(&p.root, &p.project)?;
+    let path = store.stage().join("package.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+    for (name, bytes) in [
+        ("changes.json", changes.to_string()),
+        ("interface.json", ash_pi(2)),
+        ("agent/main.py", "changed".into()),
+        ("resource/new/nested/file", "added".into()),
+    ] {
+        writer
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes.as_bytes()).unwrap();
+    }
+    drop(writer.finish().unwrap());
+    let asset = Asset {
+        name: "MirrorChyan.zip".into(),
+        size: None,
+        sha256: Some(download::hash(&path).unwrap()),
+        incremental_from: Some(base.into()),
+        url: "https://example.org/update".into(),
+        api_url: None,
+    };
+    store.deploy(&p, "v2", &asset, Source::Mirrorchyan, notify)
+}
+
+/// 清单特意省略父目录，验证自动创建及回滚移除。
+fn delta_list() -> serde_json::Value {
+    serde_json::json!({
+        "added":["resource/new/nested/file"],
+        "modified":["interface.json","agent/main.py"],
+        "deleted":["resource/old/sub/item","absent","config/maa_pi_config.json","logs/keep","debug/keep","MaaAshArmsUpdater.exe"],
+        "deleted_dir":["resource/old","resource/old/sub","local","absent-dir"],
+        "added_dir":["empty/sub"]
+    })
+}
+
+/// 增量及两次回滚只处理清单中的变更，并保留原发行清单中的未变更项。
+#[test]
+fn incremental_roundtrip() {
+    let dir = ash_fixture();
+    let root = dir.path();
+    let old = "resource/old/sub/item";
+    let new = "resource/new/nested/file";
+    let state = root.join(STATE);
+    let store = Store::open(root, "MaaAshArms").unwrap();
+    let prior = Manifest::from([
+        ("resource/keep".into(), "unchanged".into()),
+        (old.into(), "removed".into()),
+    ]);
+    save(&state.join("manifest.json"), &prior).unwrap();
+    drop(store);
+    apply_delta(root, delta_list(), "v1", &|_| {}).unwrap();
+    assert!(root.join("empty/sub").is_dir());
+    assert!(!root.join("resource/old").exists());
+    assert_eq!(fs::read(root.join(new)).unwrap(), b"added");
+    assert_eq!(fs::read(root.join("agent/main.py")).unwrap(), b"changed");
+    let after: Manifest = read(&state.join("manifest.json")).unwrap();
+    assert_eq!(after["resource/keep"], "unchanged");
+    assert!(after.contains_key(new) && !after.contains_key(old));
+    assert!(state.join("backup/files").join(old).exists());
+    let record: serde_json::Value = read(&state.join("backup/record.json")).unwrap();
+    assert!(
+        record.get("manifest").is_none(),
+        "旧更新器不得识别增量快照为整包"
+    );
+    assert_eq!(record["incremental"]["from"], "v2");
+    assert!(!state.join("backup/files/resource/keep").exists());
+    assert!(!root.join("changes.json").exists());
+    for name in [
+        "agent/custom.py",
+        "resource/keep",
+        "local/save",
+        "config/maa_pi_config.json",
+        "logs/keep",
+        "debug/keep",
+        "MaaAshArmsUpdater.exe",
+    ] {
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"old", "{name}");
+    }
+    let cfg = root.join("config/maa_pi_config.json");
+    fs::write(&cfg, "my settings").unwrap();
+    fs::write(root.join("agent/new-local"), "keep").unwrap();
+    rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+    assert_eq!(fs::read(&cfg).unwrap(), b"my settings");
+    assert_eq!(fs::read(root.join(old)).unwrap(), b"old");
+    assert!(!root.join("resource/new").exists() && !root.join("empty").exists());
+    assert_eq!(
+        read::<Manifest>(&state.join("manifest.json")).unwrap(),
+        prior
+    );
+    fs::write(&cfg, "post rollback").unwrap();
+    rollback::restore(&Project::load(root).unwrap(), true).unwrap();
+    assert_eq!(fs::read(&cfg).unwrap(), b"my settings");
+    assert_eq!(fs::read(root.join("agent/new-local")).unwrap(), b"keep");
+    assert_eq!(fs::read(root.join("resource/keep")).unwrap(), b"old");
+    assert_eq!(fs::read(root.join(new)).unwrap(), b"added");
+    assert!(root.join("empty/sub").is_dir() && !root.join("resource/old").exists());
+}
+
+/// 外部手动替换客户端后，旧增量快照不能覆盖新基线。
+#[test]
+fn incremental_stale_backup() {
+    let dir = ash_fixture();
+    let root = dir.path();
+    apply_delta(root, delta_list(), "v1", &|_| {}).unwrap();
+    fs::write(root.join("interface.json"), ash_pi(3)).unwrap();
+    assert!(rollback::restore(&Project::load(root).unwrap(), false).is_err());
+    assert_eq!(Project::load(root).unwrap().current_version, "v3");
+    assert_eq!(rollback::info(root).unwrap().unwrap().version, "v1");
+}
+
+/// 字段缺失视为空，越界、重复、清单错配或基线不符时在备份前停止。
+#[test]
+fn incremental_manifest() {
+    let dir = ash_fixture();
+    let root = dir.path();
+    let minimal = serde_json::json!({"modified":["interface.json","agent/main.py","resource/new/nested/file"]});
+    let mut invalid = vec![serde_json::json!({}), serde_json::json!({"modified":false})];
+    for (field, name) in [
+        ("added", "missing"),
+        ("modified", "../bad"),
+        ("deleted", "C:/bad"),
+        ("added_dir", "//server/test"),
+        ("deleted_dir", "../escape"),
+        ("deleted_dir", ".maa-updater"),
+        ("deleted", "AGENT/MAIN.PY"),
+        ("deleted", "changes.json"),
+        ("deleted_dir", "resource/new"),
+        ("added_dir", "interface.json/sub"),
+        ("deleted", "resource/new"),
+        ("added_dir", "changes.json/extra"),
+    ] {
+        let mut change = minimal.clone();
+        change[field] = serde_json::json!([name]);
+        invalid.push(change);
+    }
+    for change in invalid {
+        assert_eq!(
+            apply_delta(root, change.clone(), "v1", &|_| {})
+                .unwrap_err()
+                .code,
+            7,
+            "{change}"
+        );
+    }
+    assert_eq!(
+        apply_delta(root, minimal.clone(), "v0", &|_| {})
+            .unwrap_err()
+            .code,
+        7
+    );
+    assert!(!root.join(".maa-updater/backup").exists());
+    assert_eq!(Project::load(root).unwrap().current_version, "v1");
+    apply_delta(root, minimal, "v1", &|_| {}).unwrap();
+    assert_eq!(Project::load(root).unwrap().current_version, "v2");
+    assert!(root.join("resource/old/sub/item").exists());
+}
+
+/// 安装验证失败和进程中断都要恢复原文件、目录及版本。
+#[test]
+fn incremental_recovery() {
+    let dir = ash_fixture();
+    let root = dir.path();
+    let mut bad = delta_list();
+    bad["deleted"] = serde_json::json!(["python/python.exe"]);
+    assert!(apply_delta(root, bad, "v1", &|_| {}).is_err());
+    assert!(root.join("python/python.exe").is_file());
+    let result = std::panic::catch_unwind(|| {
+        apply_delta(root, delta_list(), "v1", &|event| {
+            if matches!(event, Event::Step(6)) {
+                panic!("power loss")
+            }
+        })
+    });
+    assert!(result.is_err());
+    assert!(recover(root, "MaaAshArms").unwrap());
+    assert_eq!(Project::load(root).unwrap().current_version, "v1");
+    assert!(!root.join("resource/new").exists() && !root.join("empty").exists());
+    assert!(root.join("resource/old/sub/item").exists() && root.join("agent/custom.py").exists());
+    assert!(!root.join(".maa-updater/backup").exists());
+}
 
 /// 首次整包安装也清除旧任务，回滚能找回旧文件且不影响日志和配置。
 #[test]
@@ -84,6 +315,7 @@ fn ash_arms_first_install() {
             &p,
             "v2",
             vec!["interface.json".into(), "resource/new.json".into()],
+            None,
             &|_| {},
         )
         .unwrap();
@@ -146,7 +378,7 @@ fn upgrade(root: &Path, v: u8, notify: &impl Fn(Event)) -> Result<()> {
         files.push("special.bin".to_owned());
         fs::write(dest.join("special.bin"), b"added").unwrap();
     }
-    store.install_tree(&p, &format!("v{v}"), files, notify)?;
+    store.install_tree(&p, &format!("v{v}"), files, None, notify)?;
     // 已解压且同卷的文件应直接重命名，避免为数千个资源逐一创建、刷写临时副本。
     assert!(!dest.join("interface.json").exists());
     Ok(())

@@ -114,7 +114,13 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
             let release = if let Some(tag) = tag {
                 provider.by_tag(&p, &tag)?
             } else {
-                let r = provider.check(&p, s.source, s.channel, &mut warnings)?;
+                let r = provider.check_with_key(
+                    &p,
+                    s.source,
+                    s.channel,
+                    if yes { &key } else { "" },
+                    &mut warnings,
+                )?;
                 if !version::newer(&r.tag, &p.current_version)? {
                     checked(&p, &s, &r, &warnings, machine)?;
                     return Ok(0);

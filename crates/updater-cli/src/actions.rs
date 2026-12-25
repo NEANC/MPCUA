@@ -133,7 +133,7 @@ impl Session {
         mode.authorize()?;
         p.require_entry()?;
         let s = &self.settings;
-        if r.source == Source::Mirrorchyan && !self.key.is_empty() {
+        if r.source == Source::Mirrorchyan && r.assets.is_empty() && !self.key.is_empty() {
             mode.confirm(&format!(
                 "向 MirrorChyan 申请 {} 的下载链接，可能消耗一次额度，继续吗",
                 r.tag

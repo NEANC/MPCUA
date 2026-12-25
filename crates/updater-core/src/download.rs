@@ -21,6 +21,7 @@ use std::{
 fn part(
     client: &Client,
     asset: &Asset,
+    source: Source,
     url: &str,
     path: &Path,
     range: Option<(u64, u64, u64)>,
@@ -48,7 +49,24 @@ fn part(
         result => result,
     }
     .map_err(|_| network())?;
-    let (start, limit, partial) = match (response.status().as_u16(), range) {
+    let status = response.status().as_u16();
+    if source == Source::Mirrorchyan
+        && (status != 200
+            || response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|v| v.as_bytes().starts_with(b"application/json")))
+    {
+        let code = serde_json::from_reader::<_, serde_json::Value>(response.take(16384))
+            .ok()
+            .and_then(|body| body["code"].as_i64());
+        let mut err = crate::provider::mirror_failure(status, code);
+        if err.code != 11 {
+            err.message.push_str("，请重新检查更新以获取新链接");
+        }
+        return Err(err);
+    }
+    let (start, limit, partial) = match (status, range) {
         (206, Some((a, b, n)))
             if response
                 .headers()
@@ -94,17 +112,22 @@ fn part(
 fn transfer(
     client: &Client,
     asset: &Asset,
+    source: Source,
     threads: u8,
     path: &Path,
     notify: &(impl Fn(u64) + Sync),
 ) -> Result<()> {
     File::create_new(path).map_err(|_| Error::new(6, "无法创建下载缓存"))?;
     let workers = u64::from(threads.clamp(1, 32));
-    if let Some(n) = asset.size.filter(|n| workers > 1 && *n >= workers) {
+    if let Some(n) = asset
+        .size
+        .filter(|n| source == Source::Github && workers > 1 && *n >= workers)
+    {
         let width = n.div_ceil(workers);
         if let Some(resolved) = part(
             client,
             asset,
+            source,
             &asset.url,
             path,
             Some((0, width - 1, n)),
@@ -115,8 +138,9 @@ fn transfer(
                 let mut handles = vec![];
                 for i in 1..n.div_ceil(width) {
                     let range = Some((i * width, (i * width).saturating_add(width).min(n) - 1, n));
-                    handles
-                        .push(scope.spawn(move || part(client, asset, url, path, range, notify)));
+                    handles.push(
+                        scope.spawn(move || part(client, asset, source, url, path, range, notify)),
+                    );
                 }
                 for h in handles {
                     h.join().map_err(|_| Error::new(6, "下载线程意外退出"))??;
@@ -125,7 +149,7 @@ fn transfer(
             })?;
         }
     } else {
-        part(client, asset, &asset.url, path, None, notify)?;
+        part(client, asset, source, &asset.url, path, None, notify)?;
     }
     Ok(())
 }
@@ -156,15 +180,11 @@ pub fn fetch(
     notify: &(impl Fn(u64) + Sync),
 ) -> Result<()> {
     asset.checked_hash()?;
-    let workers = if source == Source::Github {
-        settings.threads
-    } else {
-        1
-    };
     transfer(
         &client(settings, source, true)?,
         asset,
-        workers,
+        source,
+        settings.threads,
         path,
         notify,
     )

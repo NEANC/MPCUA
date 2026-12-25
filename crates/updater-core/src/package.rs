@@ -1,9 +1,9 @@
-//! 整包只解压到全新的暂存目录，检查完成后才允许进入安装事务。
+//! ZIP 只解压到全新的暂存目录，检查完成后才允许进入安装事务。
 #[cfg(test)]
 pub(crate) mod tests;
 use crate::{Error, Project, Result, version};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::Path,
@@ -48,6 +48,15 @@ pub(crate) fn config(name: &str) -> bool {
     name.split('/')
         .next()
         .is_some_and(|n| n.eq_ignore_ascii_case("config"))
+}
+
+/// ZIP 文件和增量删除项遵守同一套用户数据保护规则。
+fn protected(name: &str) -> bool {
+    let root = name.split('/').next().unwrap_or_default();
+    config(name)
+        || ["debug", "logs", "MaaAshArmsUpdater.exe"]
+            .iter()
+            .any(|s| root.eq_ignore_ascii_case(s))
 }
 
 /// 检查可用空间，未知时不启动文件替换。
@@ -96,7 +105,7 @@ fn unique_records(path: &Path, archive: &ZipArchive<File>) -> io::Result<bool> {
 
 /// 校验已解压项目的身份、版本、入口和附带的更新器。
 pub(crate) fn check_tree(dest: &Path, p: &Project, tag: &str) -> Result<()> {
-    let invalid = || Error::new(7, "整包的项目、版本、客户端或平台不匹配");
+    let invalid = || Error::new(7, "项目、版本、客户端或平台不匹配");
     let new = Project::load(dest).map_err(|_| invalid())?;
     let entry = p.require_entry()?;
     if !p.project.eq_ignore_ascii_case(&new.project)
@@ -120,15 +129,25 @@ pub(crate) fn check_tree(dest: &Path, p: &Project, tag: &str) -> Result<()> {
     {
         return Err(Error::new(
             7,
-            "MaaAshArms 整包缺少任务资源、脚本或 x64 运行环境",
+            "MaaAshArms 缺少任务资源、脚本或 x64 运行环境，请使用 GitHub 全量包",
         ));
     }
     Ok(())
 }
 
-/// 检查 ZIP，再在全新目录中逐项解压及校验 CRC，返回发行文件清单。
+/// 全量包必须独立包含完整项目，不能把增量清单当作发行文件安装。
 pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<String>> {
-    let invalid = || Error::new(7, "整包 ZIP 损坏、条目重复或包含链接");
+    let files = extract(path, dest)?;
+    if files.iter().any(|s| s.eq_ignore_ascii_case("changes.json")) {
+        return Err(Error::new(7, "全量包中包含增量清单，已停止安装"));
+    }
+    check_tree(dest, p, tag)?;
+    Ok(files)
+}
+
+/// 检查 ZIP，再在全新目录中逐项解压及校验 CRC，返回可安装文件。
+fn extract(path: &Path, dest: &Path) -> Result<Vec<String>> {
+    let invalid = || Error::new(7, "ZIP 损坏、条目重复或包含链接");
     let disk = || Error::new(8, "无法写入暂存目录");
     let mut archive =
         ZipArchive::new(File::open(path).map_err(|_| invalid())?).map_err(|_| invalid())?;
@@ -157,12 +176,7 @@ pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<St
         }
         let size = f.size();
         let mut input = (&mut f).take(size.saturating_add(1));
-        let root = name.split('/').next().unwrap_or_default();
-        let count = if config(&name)
-            || root.eq_ignore_ascii_case("debug")
-            || root.eq_ignore_ascii_case("logs")
-            || root.eq_ignore_ascii_case("MaaAshArmsUpdater.exe")
-        {
+        let count = if protected(&name) {
             io::copy(&mut input, &mut io::sink())
         } else {
             let out = dest.join(&name);
@@ -175,6 +189,96 @@ pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<St
             return Err(invalid());
         }
     }
-    check_tree(dest, p, tag)?;
     Ok(files)
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Changes {
+    added: Vec<String>,
+    modified: Vec<String>,
+    deleted: Vec<String>,
+    added_dir: Vec<String>,
+    deleted_dir: Vec<String>,
+}
+
+pub(crate) struct Delta {
+    pub deleted: Vec<String>,
+    pub directories: BTreeMap<String, bool>,
+}
+
+/// 核对所有路径及增改文件集合，未通过前不接触安装目录中的文件。
+pub(crate) fn unpack_incremental(
+    path: &Path,
+    dest: &Path,
+    p: &Project,
+    tag: &str,
+) -> Result<(Vec<String>, Delta)> {
+    let invalid = || {
+        Error::new(
+            7,
+            "增量包的 changes.json 缺失、冲突或与文件不符，请使用 GitHub 全量包",
+        )
+    };
+    let mut files = extract(path, dest)?;
+    let file = File::open(dest.join("changes.json")).map_err(|_| invalid())?;
+    let mut changes: Changes =
+        serde_json::from_reader(io::BufReader::new(file)).map_err(|_| invalid())?;
+    files.retain(|name| name != "changes.json");
+    let mut seen = HashSet::new();
+    changes.added.append(&mut changes.modified);
+    for list in [
+        &mut changes.added,
+        &mut changes.deleted,
+        &mut changes.added_dir,
+        &mut changes.deleted_dir,
+    ] {
+        for name in list.iter() {
+            safe_path(name)?;
+            if name.eq_ignore_ascii_case("changes.json") || !seen.insert(name.to_lowercase()) {
+                return Err(invalid());
+            }
+        }
+        list.retain(|name| !protected(name));
+    }
+    files.sort_unstable();
+    changes.added.sort_unstable();
+    if files != changes.added {
+        return Err(invalid());
+    }
+    let mut directories = BTreeMap::new();
+    let mut blocked: HashSet<_> = files
+        .iter()
+        .chain(&changes.deleted)
+        .chain(&changes.deleted_dir)
+        .map(|n| n.to_lowercase())
+        .collect();
+    blocked.insert("changes.json".into());
+    for name in files.iter().chain(&changes.added_dir) {
+        let mut child = name.as_str();
+        while let Some((parent, _)) = child.rsplit_once('/') {
+            if blocked.contains(&parent.to_lowercase()) {
+                return Err(invalid());
+            }
+            directories.insert(parent.to_owned(), true);
+            child = parent;
+        }
+    }
+    directories.extend(changes.added_dir.into_iter().map(|n| (n, true)));
+    directories.extend(changes.deleted_dir.into_iter().map(|n| (n, false)));
+    let new = Project::load_with_interface(&p.root, &dest.join("interface.json"))
+        .map_err(|_| invalid())?;
+    if !new.project.eq_ignore_ascii_case(&p.project)
+        || new.entry != p.entry
+        || version::parse(&new.current_version).map_err(|_| invalid())? != version::parse(tag)?
+    {
+        return Err(Error::new(7, "增量包项目或目标版本不匹配"));
+    }
+    Ok((
+        files,
+        Delta {
+            deleted: changes.deleted,
+            directories,
+        },
+    ))
 }

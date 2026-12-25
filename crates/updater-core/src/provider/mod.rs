@@ -1,6 +1,7 @@
 //! 隔离下载授权与查询，错误数据和地址不会直接进入 UI。
 mod github;
 mod mirrorchyan;
+pub(crate) use mirrorchyan::failure as mirror_failure;
 #[cfg(test)]
 mod tests;
 
@@ -65,6 +66,9 @@ pub struct Asset {
     pub name: String,
     pub size: Option<u64>,
     pub sha256: Option<String>,
+    /// 增量包绑定请求时的本地版本，不能用于另一份安装。
+    #[serde(skip)]
+    pub(crate) incremental_from: Option<String>,
     #[serde(skip)]
     pub(crate) url: String,
     #[serde(skip)]
@@ -81,6 +85,11 @@ impl std::fmt::Debug for Asset {
 }
 
 impl Asset {
+    /// GitHub 发行包始终为全量，镜像包型以授权响应为准。
+    pub fn is_incremental(&self) -> bool {
+        self.incremental_from.is_some()
+    }
+
     /// 开始下载前拒绝无有效摘要或非 HTTPS 的候选包。
     pub fn checked_hash(&self) -> Result<&str> {
         self.sha256
@@ -236,16 +245,51 @@ impl Provider {
         channel: Channel,
         warnings: &mut Vec<Error>,
     ) -> Result<Release> {
+        self.check_with_key(p, source, channel, "", warnings)
+    }
+
+    /// 已明确授权的命令行更新复用一次响应中的版本和下载链接。
+    pub fn check_with_key(
+        &self,
+        p: &Project,
+        source: Source,
+        channel: Channel,
+        key: &str,
+        warnings: &mut Vec<Error>,
+    ) -> Result<Release> {
         version::parse(&p.current_version)?;
         if source == Source::Mirrorchyan || (source == Source::Auto && p.mirror_enabled) {
-            match self.mirror_release(p, channel, "") {
+            match self.mirror_release(p, channel, key) {
+                Ok(r)
+                    if !key.is_empty()
+                        && r.assets.is_empty()
+                        && version::newer(&r.tag, &p.current_version)? =>
+                {
+                    return self.no_link(p, &r.tag, source, warnings);
+                }
                 Ok(r) => return Ok(r),
-                Err(e) if source == Source::Auto => warnings.push(e),
+                Err(e) if source == Source::Auto && e.code != 7 => warnings.push(e),
                 Err(e) => return Err(e),
             }
         }
         self.github_latest(p, channel)
             .map_err(|e| fallback_error(e, warnings))
+    }
+
+    /// 缺少可用链接时，自动模式仍锁定刚刚确认的版本。
+    fn no_link(
+        &self,
+        p: &Project,
+        tag: &str,
+        source: Source,
+        warnings: &mut Vec<Error>,
+    ) -> Result<Release> {
+        let e = Error::new(4, "MirrorChyan 未提供下载地址");
+        if source != Source::Auto {
+            return Err(e);
+        }
+        warnings.push(e);
+        self.by_tag(p, tag).map_err(|e| fallback_error(e, warnings))
     }
 
     /// 用户决定安装后才授权。已选版本不可变，包验证错误不触发回退。
@@ -259,12 +303,17 @@ impl Provider {
         warnings: &mut Vec<Error>,
     ) -> Result<Release> {
         p.require_entry()?;
-        if r.source == Source::Github {
+        if r.source == Source::Github || !r.assets.is_empty() {
             return Ok(r);
         }
         if !key.is_empty() {
             match self.mirror_release(p, channel, key) {
-                Ok(a) if version::parse(&r.tag)? == version::parse(&a.tag)? => return Ok(a),
+                Ok(a) if version::parse(&r.tag)? == version::parse(&a.tag)? => {
+                    if a.assets.is_empty() {
+                        return self.no_link(p, &r.tag, source, warnings);
+                    }
+                    return Ok(a);
+                }
                 Ok(_) => {
                     let e = Error::new(4, "镜像授权版本发生变化，停止使用该授权");
                     if source != Source::Auto {
@@ -276,7 +325,7 @@ impl Provider {
                 Err(e) => return Err(e),
             }
         } else if source == Source::Mirrorchyan {
-            return Err(Error::new(11, "下载镜像整包需要 CDK"));
+            return Err(Error::new(11, "使用 MirrorChyan 下载需要 CDK"));
         }
         self.by_tag(p, &r.tag)
             .map_err(|e| fallback_error(e, warnings))

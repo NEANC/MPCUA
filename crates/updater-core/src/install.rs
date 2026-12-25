@@ -32,9 +32,23 @@ pub(crate) struct Snapshot {
     pub project: String,
     pub version: String,
     pub created: i64,
-    manifest: Manifest,
+    #[serde(flatten)]
+    scope: Scope,
     // None 标记当时不存在的文件，回滚时只删除这些新增文件。
     files: BTreeMap<String, Option<String>>,
+}
+
+// 保留旧整包记录的 manifest 字段。旧版缺少增量处理能力，读到增量记录时必须停止。
+#[derive(Serialize, Deserialize)]
+enum Scope {
+    #[serde(rename = "manifest")]
+    Full(Manifest),
+    #[serde(rename = "incremental")]
+    Incremental {
+        from: String,
+        manifest: Manifest,
+        directories: BTreeMap<String, bool>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -269,11 +283,27 @@ impl Store {
         let before = self.stage().join("before");
         let files = before.join("files");
         fs::create_dir_all(&files).map_err(disk)?;
+        let manifest = self.manifest()?;
+        let scope = match &target.scope {
+            Scope::Full(_) => Scope::Full(manifest),
+            Scope::Incremental { directories, .. } => {
+                let mut prior = BTreeMap::new();
+                for name in directories.keys() {
+                    let exists = guarded(&self.root, name)?.try_exists().map_err(disk)?;
+                    prior.insert(name.clone(), exists);
+                }
+                Scope::Incremental {
+                    from: target.version.clone(),
+                    manifest,
+                    directories: prior,
+                }
+            }
+        };
         let mut snap = Snapshot {
             project: p.project.clone(),
             version: p.current_version.clone(),
             created: chrono::Utc::now().timestamp(),
-            manifest: self.manifest()?,
+            scope,
             files: BTreeMap::new(),
         };
         for name in names {
@@ -300,6 +330,14 @@ impl Store {
             return Err(Error::new(9, "恢复文件目录不存在"));
         }
         let mut max = 0;
+        if let Scope::Incremental { directories, .. } = &target.scope {
+            for name in directories.keys() {
+                let path = guarded(&self.root, name)?;
+                if path.try_exists().map_err(disk)? && !path.is_dir() {
+                    return Err(Error::new(8, "增量目录与本地文件冲突"));
+                }
+            }
+        }
         for (name, hash) in &target.files {
             guarded(&self.root, name)?;
             if let Some(hash) = hash {
@@ -311,17 +349,58 @@ impl Store {
         package::space(&self.state, max)
     }
 
-    /// 新包同卷重命名，回放时保留备份原件，已恢复的内容不再改写。
+    /// 从最深层开始只移除空目录，清单外的用户文件留在原位。
+    fn apply_directories(&self, dirs: &BTreeMap<String, bool>) -> Result<()> {
+        let mut removed: Vec<_> = dirs.iter().filter(|(_, keep)| !**keep).collect();
+        removed.sort_by_key(|(name, _)| std::cmp::Reverse(name.matches('/').count()));
+        for (name, _) in removed {
+            let path = guarded(&self.root, name)?;
+            if let Err(e) = fs::remove_dir(path)
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                return Err(disk(e));
+            }
+        }
+        for (name, keep) in dirs {
+            if *keep {
+                fs::create_dir_all(guarded(&self.root, name)?).map_err(disk)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 删除旧文件后再处理目录，新包同卷重命名，回放时保留备份原件。
     fn apply(&self, target: &Snapshot, from: &Path) -> Result<()> {
         let mut own = None;
         let staging = self.stage();
         let fresh = from == staging.join("new");
         for (name, hash) in &target.files {
+            if hash.is_none() {
+                let path = guarded(&self.root, name)?;
+                if path.try_exists().map_err(disk)? && !current(&path) {
+                    fs::remove_file(path).map_err(disk)?;
+                }
+            }
+        }
+        let manifest = match &target.scope {
+            Scope::Full(manifest) => manifest,
+            Scope::Incremental {
+                directories,
+                manifest,
+                ..
+            } => {
+                self.apply_directories(directories)?;
+                manifest
+            }
+        };
+        for (name, hash) in &target.files {
+            let Some(h) = hash else { continue };
             let path = guarded(&self.root, name)?;
             if current(&path) {
-                if let Some(h) = hash
-                    && download::verify(&path, h).is_err()
-                {
+                if download::verify(&path, h).is_err() {
                     if !name.eq_ignore_ascii_case("MaaUpdater.exe") {
                         return Err(Error::new(8, "更新器与目标文件路径冲突"));
                     }
@@ -329,28 +408,24 @@ impl Store {
                 }
                 continue;
             }
-            if let Some(h) = hash {
-                if path.is_file() && download::verify(&path, h).is_ok() {
-                    continue;
-                }
-                let parent = path.parent().unwrap();
-                fs::create_dir_all(parent).map_err(disk)?;
-                let src = guarded(from, name)?;
-                if fresh {
-                    fs::rename(src, path).map_err(disk)?;
-                } else {
-                    let mut file = NamedTempFile::new_in(&staging).map_err(disk)?;
-                    io::copy(&mut File::open(src).map_err(disk)?, &mut file).map_err(disk)?;
-                    file.persist(path).map_err(|e| disk(e.error))?;
-                }
-            } else if path.try_exists().map_err(disk)? {
-                fs::remove_file(path).map_err(disk)?;
+            if path.is_file() && download::verify(&path, h).is_ok() {
+                continue;
+            }
+            let parent = path.parent().unwrap();
+            fs::create_dir_all(parent).map_err(disk)?;
+            let src = guarded(from, name)?;
+            if fresh {
+                fs::rename(src, path).map_err(disk)?;
+            } else {
+                let mut file = NamedTempFile::new_in(&staging).map_err(disk)?;
+                io::copy(&mut File::open(src).map_err(disk)?, &mut file).map_err(disk)?;
+                file.persist(path).map_err(|e| disk(e.error))?;
             }
         }
         if let Some(next) = own {
             self_replace::self_replace(next).map_err(disk)?
         }
-        save(&self.state.join("manifest.json"), &target.manifest)
+        save(&self.state.join("manifest.json"), manifest)
     }
 
     /// 核对写入内容、已移除文件和版本，恢复时也执行。
@@ -370,30 +445,74 @@ impl Store {
         {
             return Err(Error::new(8, "安装结果与目标版本不符"));
         }
+        if matches!(target.scope, Scope::Incremental { .. }) {
+            package::check_tree(&self.root, &p, &target.version)?;
+        }
         Ok(())
     }
 
-    /// 根据新清单安装，仅移除仍与上一版摘要一致的旧文件。
+    /// 下载完成后只使用同一份授权的摘要、包型和基线版本。
+    fn deploy(
+        &self,
+        p: &Project,
+        tag: &str,
+        asset: &Asset,
+        source: Source,
+        notify: &impl Fn(Event),
+    ) -> Result<()> {
+        let path = self.stage().join("package.zip");
+        let dest = self.stage().join("new");
+        notify(Event::Step(2));
+        download::verify(&path, asset.checked_hash()?)?;
+        notify(Event::Step(3));
+        if let Some(base) = &asset.incremental_from {
+            if source != Source::Mirrorchyan
+                || !p.mirror_enabled
+                || p.entry != Some(crate::project::ASH_ARMS_ENTRY)
+                || base != &p.current_version
+                || !version::newer(tag, base)?
+            {
+                return Err(Error::new(7, "增量包与本地版本或来源不符，请重新检查更新"));
+            }
+            package::check_tree(&self.root, p, base)?;
+            let (files, delta) = package::unpack_incremental(&path, &dest, p, tag)?;
+            self.install_tree(p, tag, files, Some(delta), notify)
+        } else {
+            let files = package::unpack(&path, &dest, p, tag)?;
+            self.install_tree(p, tag, files, None, notify)
+        }
+    }
+
+    /// 全量按新清单清理，增量保留未变更项并只删除明确列出的文件。
     fn install_tree(
         &self,
         p: &Project,
         tag: &str,
         files: Vec<String>,
+        delta: Option<package::Delta>,
         notify: &impl Fn(Event),
     ) -> Result<()> {
         let from = self.stage().join("new");
         let mut manifest = Manifest::new();
         let mut changes = BTreeMap::new();
-        let mut new_names = std::collections::HashSet::new();
         for name in files {
             let hash = download::hash(&guarded(&from, &name)?).map_err(disk)?;
-            new_names.insert(name.to_lowercase());
             manifest.insert(name.clone(), hash.clone());
             changes.insert(name, Some(hash));
         }
+        let directories = delta.map(|d| {
+            changes.extend(d.deleted.into_iter().map(|name| (name, None)));
+            d.directories
+        });
+        let changed: std::collections::HashSet<_> =
+            changes.keys().map(|s| s.to_lowercase()).collect();
         for (name, hash) in self.manifest()? {
-            if !new_names.contains(&name.to_lowercase())
-                && !package::config(&name)
+            if changed.contains(&name.to_lowercase()) {
+                continue;
+            }
+            if directories.is_some() {
+                manifest.insert(name, hash);
+            } else if !package::config(&name)
                 && !name.eq_ignore_ascii_case("MaaUpdater.exe")
                 && download::verify(&guarded(&self.root, &name)?, &hash).is_ok()
             {
@@ -404,7 +523,14 @@ impl Store {
             project: p.project.clone(),
             version: tag.to_string(),
             created: 0,
-            manifest,
+            scope: match directories {
+                Some(directories) => Scope::Incremental {
+                    from: p.current_version.clone(),
+                    manifest,
+                    directories,
+                },
+                None => Scope::Full(manifest),
+            },
             files: changes,
         };
         self.change(p, target, &from, notify)
@@ -421,8 +547,15 @@ impl Store {
         if p != &Project::load(&self.root)? || !p.project.eq_ignore_ascii_case(&target.project) {
             return Err(Error::new(8, "项目已变化或备份不属于当前项目，请重新检查"));
         }
-        // 安装和回滚都要替换整套任务，旧文件在删除前一并进入反向快照。
-        if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
+        // 只有整包及其回滚替换整套任务，增量的反向快照也必须保留未变更文件。
+        if let Scope::Incremental { from, .. } = &target.scope {
+            if version::parse(&p.current_version)? != version::parse(from)? {
+                return Err(Error::new(
+                    8,
+                    "当前版本与增量备份不匹配，请使用 GitHub 全量包",
+                ));
+            }
+        } else if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
             let mut previous = vec![];
             for folder in ["agent", "resource"] {
                 collect_files(&self.root, folder, &mut previous)?;
@@ -547,7 +680,7 @@ pub fn recover(root: &Path, project: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// 在同一项目锁内下载、校验和部署完整发行包。
+/// 在同一项目锁内下载、校验和部署发行包。
 pub fn install(
     p: &Project,
     tag: &str,
@@ -557,16 +690,12 @@ pub fn install(
     notify: &(impl Fn(Event) + Sync),
 ) -> Result<()> {
     p.require_entry()?;
-    let hash = asset.checked_hash()?;
+    asset.checked_hash()?;
     let store = Store::open(&p.root, &p.project)?;
     let stage = store.stage();
     package::space(&stage, asset.size.unwrap_or(0))?;
     let path = stage.join("package.zip");
     notify(Event::Step(1));
     download::fetch(asset, source, settings, &path, &|n| notify(Event::Bytes(n)))?;
-    notify(Event::Step(2));
-    download::verify(&path, hash)?;
-    notify(Event::Step(3));
-    let files = package::unpack(&path, &stage.join("new"), p, tag)?;
-    store.install_tree(p, tag, files, notify)
+    store.deploy(p, tag, asset, source, notify)
 }

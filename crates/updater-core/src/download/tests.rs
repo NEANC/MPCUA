@@ -29,6 +29,7 @@ fn github_asset_api() {
     let d = tempfile::tempdir().unwrap();
     let asset = Asset {
         name: "test.zip".into(),
+        incremental_from: None,
         size: Some(2),
         sha256: None,
         url: format!("http://{addr}/browser"),
@@ -44,11 +45,58 @@ fn github_asset_api() {
         true,
     )
     .unwrap();
-    transfer(&c, &asset, 2, &path, &|_| {}).unwrap();
+    transfer(&c, &asset, Source::Github, 2, &path, &|_| {}).unwrap();
     server.join().unwrap();
     assert_eq!(fs::read(path).unwrap(), b"12");
 }
 use std::{io::BufRead, net::TcpListener, sync::Mutex};
+
+/// 授权地址失效后不重复请求，不向用户回显服务端原文或签名。
+#[test]
+fn mirror_download_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        let headers = std::io::BufReader::new(&c)
+            .lines()
+            .map_while(std::result::Result::ok)
+            .take_while(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!headers.to_lowercase().contains("range:"));
+        let body = r#"{"code":7003,"msg":"private"}"#;
+        write!(
+            c,
+            "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let asset = Asset {
+        name: "MirrorChyan.zip".into(),
+        incremental_from: Some("v1".into()),
+        size: Some(100),
+        sha256: None,
+        url: format!("http://{addr}/private"),
+        api_url: None,
+    };
+    let c = client(&Settings::default(), Source::Mirrorchyan, true).unwrap();
+    let e = transfer(
+        &c,
+        &asset,
+        Source::Mirrorchyan,
+        32,
+        &dir.path().join("x"),
+        &|_| {},
+    )
+    .unwrap_err();
+    server.join().unwrap();
+    assert_eq!(e.http_status, Some(403));
+    assert_eq!(e.business_code, Some(7003));
+    assert!(!e.message.contains("private"));
+}
 
 /// 模拟 Range 请求与镜像单连接，检查实际输出数据和摘要错误。
 #[test]
@@ -110,12 +158,14 @@ fn transfer_modes() {
             &client,
             &Asset {
                 name: "test.zip".into(),
+                incremental_from: None,
                 size: Some(8),
                 sha256: None,
                 url,
                 api_url: None,
             },
-            if single { 1 } else { 2 },
+            source,
+            2,
             &path,
             &|bytes| *read.lock().unwrap() += bytes,
         )

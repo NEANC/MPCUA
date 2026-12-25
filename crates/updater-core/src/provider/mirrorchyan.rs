@@ -2,7 +2,7 @@ use super::*;
 use crate::clean;
 
 /// 保留 HTTP 和业务码，不回显授权响应中的隐私信息。
-fn failure(status: u16, code: Option<i64>) -> Error {
+pub(crate) fn failure(status: u16, code: Option<i64>) -> Error {
     let hint = match code {
         Some(1) => "未分类业务错误",
         Some(1001) => "请求参数错误",
@@ -44,12 +44,18 @@ impl Provider {
             .rid
             .as_deref()
             .ok_or_else(|| Error::new(4, "项目未声明镜像资源"))?;
+        let current = if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
+            format!("v{}", p.current_version.trim_start_matches(['v', 'V']))
+        } else {
+            String::new()
+        };
         let mut request = self
             .mirror_client
             .get(format!("{}/api/resources/{rid}/latest", self.mirror))
             .query(&[
                 ("user_agent", "MaaAshArmsUpdater"),
                 ("channel", channel.name()),
+                ("current_version", current.as_str()),
                 ("cdk", key),
             ]);
         if p.multiplatform == Some(true) {
@@ -74,7 +80,7 @@ impl Provider {
         Ok(body["data"].take())
     }
 
-    /// 空 CDK 时只读取版本和更新说明，授权时必须是有 SHA-256 的 HTTPS 完整包。
+    /// 检查只读版本说明，授权后从同一响应取得包型、地址和摘要。
     pub(super) fn mirror_release(
         &self,
         p: &Project,
@@ -96,23 +102,36 @@ impl Provider {
         }
         if key.is_empty() {
             r.notes = clean(data["release_note"].as_str().unwrap_or_default());
-        } else {
+        } else if version::newer(&r.tag, &p.current_version)? {
             let url = data["url"].as_str().unwrap_or_default();
+            if url.is_empty() {
+                return Ok(r);
+            }
+            let incremental_from = match data["update_type"].as_str() {
+                Some("full") => None,
+                Some("incremental") if p.entry == Some(crate::project::ASH_ARMS_ENTRY) => {
+                    Some(p.current_version.clone())
+                }
+                _ => return Err(Error::new(7, "MirrorChyan 包型未知或增量版本不适用")),
+            };
             let hash = data["sha256"].as_str().and_then(digest);
             let size = data["filesize"].as_u64();
-            if data["update_type"] != "full"
+            if (p.multiplatform == Some(true)
+                && (data["os"].as_str().is_some_and(|v| v != "windows")
+                    || data["arch"].as_str().is_some_and(|v| v != "amd64")))
                 || !valid_url(url)
                 || hash.is_none()
                 || (!data["filesize"].is_null() && size.unwrap_or_default() == 0)
             {
                 return Err(Error::new(
                     7,
-                    "MirrorChyan 需要有效的 HTTPS 整包、文件大小和 SHA-256",
+                    "MirrorChyan 下载包的平台、HTTPS 地址、文件大小或 SHA-256 无效",
                 ));
             }
             r.expires = data["cdk_expired_time"].as_i64();
             r.assets.push(Asset {
                 name: "MirrorChyan.zip".into(),
+                incremental_from,
                 size,
                 sha256: hash,
                 url: url.to_owned(),
