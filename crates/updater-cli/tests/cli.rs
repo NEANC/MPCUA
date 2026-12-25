@@ -215,16 +215,23 @@ fn standalone_startup_error() {
     let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(3));
     let message = String::from_utf8(output.stderr).unwrap();
-    for text in [
-        "找不到同目录的 interface.json",
-        "MaaAshArmsUpdater.exe",
-        "MaaAshArms.exe",
-        "同一文件夹",
-        "重新双击",
-    ] {
-        assert!(message.contains(text), "缺少 {text}，实际输出为 {message}");
-    }
-    assert!(!message.contains("回车") && output.stdout.is_empty());
+    assert_eq!(
+        message.lines().collect::<Vec<_>>(),
+        [
+            "错误：未找到 interface.json",
+            "",
+            "解决方案：",
+            "请使用 --project 命令指定项目目录",
+            "",
+            "或将更新器放入 MaaAshArms 安装目录。",
+            "确认以下三个文件在同一文件夹内，然后重新双击更新器。",
+            "",
+            "MaaAshArms.exe",
+            "interface.json",
+            "MaaAshArmsUpdater.exe",
+        ]
+    );
+    assert!(output.stdout.is_empty());
     let info = command.arg("info").arg("--json").output().unwrap();
     assert_eq!(info.status.code(), Some(3));
     let json: Value = serde_json::from_slice(&info.stdout).unwrap();
