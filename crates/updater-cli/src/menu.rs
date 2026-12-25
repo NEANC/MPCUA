@@ -181,8 +181,15 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
     println!("正在查询 CDK 状态...");
     let settings = &session.settings;
     match Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &session.key)) {
-        Ok(until) => session.checked_cdk(p, until),
-        Err(e) => session.cdk = CdkStatus::Failed(e.message),
+        Ok(until) => {
+            session.authorization_failed =
+                until.is_some_and(|time| time > 0 && time <= chrono::Utc::now().timestamp());
+            session.checked_cdk(p, until)
+        }
+        Err(e) => {
+            session.authorization_failed = true;
+            session.cdk = CdkStatus::Failed(e.message)
+        }
     }
     Ok(())
 }
@@ -312,22 +319,30 @@ fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
 }
 
 enum Latest {
-    Pending(mpsc::Receiver<(Result<Release>, Vec<Error>)>),
-    Ready(Release),
-    Failed(Error),
+    Pending(mpsc::Receiver<(Result<Release>, Vec<Error>, bool)>),
+    Ready {
+        release: Release,
+        cdk_status: Option<CdkStatus>,
+    },
+    Failed {
+        error: Error,
+        cdk_status: Option<CdkStatus>,
+    },
 }
 
 impl Latest {
-    /// 查询线程只接收项目和公开设置，慢网络下仍可进入菜单设置代理或离线回滚。
-    fn check(p: &Project, settings: &Settings) -> Self {
+    /// 启动检查可授权一次，后续刷新传入空密钥避免重复签发链接。
+    fn check(p: &Project, settings: &Settings, key: &str) -> Self {
         println!("正在检查更新...");
         let (tx, rx) = mpsc::channel();
-        let (p, s) = (p.clone(), settings.clone());
+        let (p, s, key) = (p.clone(), settings.clone(), Zeroizing::new(key.to_owned()));
+        let had_key = !key.is_empty();
         std::thread::spawn(move || {
             let mut warnings = vec![];
-            let release =
-                Provider::new(&s).and_then(|api| api.check(&p, s.source, s.channel, &mut warnings));
-            let _ = tx.send((release, warnings));
+            let release = Provider::new(&s).and_then(|api| {
+                api.check_for_startup(&p, s.source, s.channel, &key, &mut warnings)
+            });
+            let _ = tx.send((release, warnings, had_key));
         });
         let mut latest = Self::Pending(rx);
         latest.poll(Duration::from_secs(3));
@@ -338,30 +353,61 @@ impl Latest {
     fn poll(&mut self, timeout: Duration) {
         let Self::Pending(rx) = self else { return };
         *self = match rx.recv_timeout(timeout) {
-            Ok((Ok(release), warnings)) => {
+            Ok((Ok(release), warnings, had_key)) => {
                 print_warnings(&warnings);
-                Self::Ready(release)
+                let cdk_status = had_key.then(|| {
+                    if let Some(error) = warnings.first() {
+                        CdkStatus::Failed(error.message.clone())
+                    } else {
+                        CdkStatus::Checked(release.expires)
+                    }
+                });
+                Self::Ready {
+                    release,
+                    cdk_status,
+                }
             }
-            Ok((Err(error), _)) => Self::Failed(error),
+            Ok((Err(error), warnings, had_key)) => {
+                print_warnings(&warnings);
+                let cdk_status = (had_key && error.code != 2 && error.code != 3)
+                    .then(|| CdkStatus::Failed(error.message.clone()));
+                Self::Failed { error, cdk_status }
+            }
             Err(RecvTimeoutError::Timeout) => return,
-            Err(RecvTimeoutError::Disconnected) => Self::Failed(Error::new(4, "检查中断")),
+            Err(RecvTimeoutError::Disconnected) => Self::Failed {
+                error: Error::new(4, "检查中断"),
+                cdk_status: None,
+            },
         };
+    }
+
+    /// 每次启动检查只向会话应用一次 CDK 结果，独立的 C 查询不会被覆盖。
+    fn take_cdk_status(&mut self) -> Option<CdkStatus> {
+        match self {
+            Self::Ready { cdk_status, .. } | Self::Failed { cdk_status, .. } => cdk_status.take(),
+            Self::Pending(_) => None,
+        }
+    }
+
+    /// 失败检查允许按 1 重试。
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
     }
 
     /// 只有当前频道存在更高版本时才提示升级。
     fn status(&self, current: &str) -> Result<String> {
         Ok(match self {
             Self::Pending(_) => "检查中，按 1 查看结果".into(),
-            Self::Failed(e) => format!("检查失败，按 1 重试（{e}）"),
-            Self::Ready(r) => {
-                let state = if version::newer(&r.tag, current)? {
+            Self::Failed { error, .. } => format!("检查失败，按 1 重试（{error}）"),
+            Self::Ready { release, .. } => {
+                let state = if version::newer(&release.tag, current)? {
                     "有新版本"
-                } else if version::newer(current, &r.tag)? {
+                } else if version::newer(current, &release.tag)? {
                     "当前版本更高"
                 } else {
                     "已是最新"
                 };
-                format!("{}（{state}）", r.tag)
+                format!("{}（{state}）", release.tag)
             }
         })
     }
@@ -382,7 +428,7 @@ fn latest_status() {
         assets: vec![],
         expires: None,
     };
-    tx.send((Ok(release), vec![])).unwrap();
+    tx.send((Ok(release), vec![], false)).unwrap();
     drop(tx);
     latest.poll(Duration::ZERO);
     assert_eq!(latest.status("v1").unwrap(), "v2（有新版本）");
@@ -458,11 +504,15 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             ),
         }
     }
-    let mut latest = Latest::check(&p, &session.settings);
+    let mut latest = Latest::check(&p, &session.settings, &session.key);
     loop {
         latest.poll(Duration::ZERO);
+        if let Some(status) = latest.take_cdk_status() {
+            session.authorization_failed = matches!(status, CdkStatus::Failed(_));
+            session.cdk = status;
+        }
         let s = &session.settings;
-        let previous = (s.source, s.channel, s.proxy.clone());
+        let previous = (s.source, s.channel);
         let backup = match rollback::info(&p.root) {
             Ok(Some(b)) => b.version,
             Ok(None) => "无".into(),
@@ -499,15 +549,25 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             channel(s.channel),
             s.threads,
         );
-        let result = match ask("请选择操作")?.to_ascii_lowercase().as_str() {
+        let choice = ask("请选择操作")?.to_ascii_lowercase();
+        let result = match choice.as_str() {
             "1" => {
-                if matches!(latest, Latest::Failed(_)) {
-                    latest = Latest::check(&p, &session.settings);
+                if latest.failed() {
+                    let key = if session.authorization_failed {
+                        ""
+                    } else {
+                        session.key.as_str()
+                    };
+                    latest = Latest::check(&p, &session.settings, key);
                 } else {
                     latest.poll(Duration::from_secs(3));
                 }
+                if let Some(status) = latest.take_cdk_status() {
+                    session.authorization_failed = matches!(status, CdkStatus::Failed(_));
+                    session.cdk = status;
+                }
                 match &latest {
-                    Latest::Ready(r) => update(&p, &mut session, Some(r)),
+                    Latest::Ready { release, .. } => update(&p, &mut session, Some(release)),
                     _ => Ok(()),
                 }
             }
@@ -530,8 +590,13 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         install::recover(&p.root, &p.project)?;
         let next = crate::load_project(&p.root)?;
         let s = &session.settings;
-        if next != p || previous != (s.source, s.channel, s.proxy.clone()) {
-            latest = Latest::check(&next, s);
+        if session.startup_link_failed {
+            session.startup_link_failed = false;
+            latest = Latest::check(&next, s, "");
+        } else if matches!(choice.as_str(), "5" | "x") {
+            latest = Latest::check(&next, s, "");
+        } else if next != p || previous != (s.source, s.channel) {
+            latest = Latest::check(&next, s, "");
         }
         p = next;
     }

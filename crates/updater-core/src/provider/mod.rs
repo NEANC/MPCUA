@@ -276,6 +276,41 @@ impl Provider {
             .map_err(|e| fallback_error(e, warnings))
     }
 
+    /// 菜单启动时直接复用 CDK 签发的链接，失败后匿名重查再回退 GitHub。
+    pub fn check_for_startup(
+        &self,
+        p: &Project,
+        source: Source,
+        channel: Channel,
+        key: &str,
+        warnings: &mut Vec<Error>,
+    ) -> Result<Release> {
+        version::parse(&p.current_version)?;
+        if key.is_empty() {
+            return self.check(p, source, channel, warnings);
+        }
+        if source == Source::Github || !p.mirror_enabled {
+            return self
+                .github_latest(p, channel)
+                .map_err(|e| fallback_error(e, warnings));
+        }
+        match self.mirror_startup_release(p, channel, key) {
+            Ok(r) => Ok(r),
+            Err(e) if e.code == 7 => Err(e),
+            Err(e) => {
+                warnings.push(e);
+                match self.mirror_startup_release(p, channel, "") {
+                    Ok(r) => Ok(r),
+                    Err(e) => {
+                        warnings.push(e);
+                        self.github_latest(p, channel)
+                            .map_err(|e| fallback_error(e, warnings))
+                    }
+                }
+            }
+        }
+    }
+
     /// 缺少可用链接时，自动模式仍锁定刚刚确认的版本。
     fn no_link(
         &self,

@@ -15,6 +15,8 @@ pub struct Session {
     pub key: Zeroizing<String>,
     pub storage: CdkStorage,
     pub cdk: CdkStatus,
+    pub authorization_failed: bool,
+    pub startup_link_failed: bool,
 }
 
 #[derive(Default)]
@@ -133,13 +135,18 @@ impl Session {
         mode.authorize()?;
         p.require_entry()?;
         let s = &self.settings;
-        if r.source == Source::Mirrorchyan && r.assets.is_empty() && !self.key.is_empty() {
+        let key = if self.authorization_failed {
+            ""
+        } else {
+            self.key.as_str()
+        };
+        if r.source == Source::Mirrorchyan && r.assets.is_empty() && !key.is_empty() {
             mode.confirm(&format!(
                 "向 MirrorChyan 申请 {} 的下载链接，可能消耗一次额度，继续吗",
                 r.tag
             ))?;
         }
-        let resolved = provider.resolve(p, r, s.source, s.channel, &self.key, &mut warnings);
+        let resolved = provider.resolve(p, r, s.source, s.channel, key, &mut warnings);
         if let Some(e) = warnings
             .iter()
             .chain(resolved.as_ref().err())
@@ -216,7 +223,13 @@ impl Session {
             r.tag
         ))?;
         let progress = progress(chosen.size, mode.machine);
-        install::install(p, &r.tag, chosen, r.source, &self.settings, &progress)?;
+        let signed_mirror_link = r.source == Source::Mirrorchyan && !r.assets.is_empty();
+        if let Err(e) = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress) {
+            if signed_mirror_link {
+                self.startup_link_failed = true;
+            }
+            return Err(e);
+        }
         let actual = Project::load(&p.root)?;
         if mode.machine {
             println!(

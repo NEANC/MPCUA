@@ -188,7 +188,7 @@ fn menu_startup_check() {
     assert!(first.contains("正在检查更新"));
     assert!(first.contains("最新版本    检查失败") && first.contains("按 1 重试"));
     assert!(first.contains("[1] 更新摘要") && !text.contains("[1] 检查更新"));
-    assert_eq!(text.matches("正在检查更新").count(), 5, "{text}");
+    assert_eq!(text.matches("正在检查更新").count(), 3, "{text}");
     assert!(!text.contains("正在查询 CDK") && !text.contains("下载并安装"));
     assert!(error.is_empty(), "{error}");
 }

@@ -35,6 +35,17 @@ pub(crate) fn failure(status: u16, code: Option<i64>) -> Error {
 }
 
 impl Provider {
+    /// 保留未包含 CDK 或下载链接的更新日志行。
+    fn startup_notes(note: &str, key: &str) -> String {
+        note.lines()
+            .filter(|line| {
+                !line.contains(key) && !line.contains("http://") && !line.contains("https://")
+            })
+            .map(clean)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// 查询和授权共享接口，禁止重定向和重复申请签名链接。
     fn mirror_get(&self, p: &Project, channel: Channel, current: &str, key: &str) -> Result<Value> {
         if !p.mirror_enabled {
@@ -82,6 +93,27 @@ impl Provider {
         channel: Channel,
         key: &str,
     ) -> Result<Release> {
+        self.mirror_release_inner(p, channel, key, false)
+    }
+
+    /// 菜单启动查询可显示过滤后的更新日志，并保留同一响应中的授权结果。
+    pub(super) fn mirror_startup_release(
+        &self,
+        p: &Project,
+        channel: Channel,
+        key: &str,
+    ) -> Result<Release> {
+        self.mirror_release_inner(p, channel, key, true)
+    }
+
+    /// 解析 MirrorChyan 响应，命令行仍不展示带密钥响应中的更新日志。
+    fn mirror_release_inner(
+        &self,
+        p: &Project,
+        channel: Channel,
+        key: &str,
+        startup_notes: bool,
+    ) -> Result<Release> {
         let current = if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
             format!("v{}", p.current_version.trim_start_matches(['v', 'V']))
         } else {
@@ -97,12 +129,18 @@ impl Provider {
             assets: vec![],
             expires: None,
         };
+        if !key.is_empty() {
+            r.expires = data["cdk_expired_time"].as_i64();
+        }
         if !r.allowed(channel) {
             return Err(Error::new(4, "镜像返回了不属于当前频道的版本"));
         }
         if key.is_empty() {
             r.notes = clean(data["release_note"].as_str().unwrap_or_default());
-        } else if version::newer(&r.tag, &p.current_version)? {
+        } else if startup_notes {
+            r.notes = Self::startup_notes(data["release_note"].as_str().unwrap_or_default(), key);
+        }
+        if !key.is_empty() && version::newer(&r.tag, &p.current_version)? {
             let url = data["url"].as_str().unwrap_or_default();
             if url.is_empty() {
                 return Ok(r);
@@ -128,7 +166,6 @@ impl Provider {
                     "MirrorChyan 下载包的平台、HTTPS 地址、文件大小或 SHA-256 无效",
                 ));
             }
-            r.expires = data["cdk_expired_time"].as_i64();
             r.assets.push(Asset {
                 name: "MirrorChyan.zip".into(),
                 incremental_from,
