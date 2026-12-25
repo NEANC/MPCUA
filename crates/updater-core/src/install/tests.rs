@@ -518,6 +518,43 @@ fn failed_validation() {
     assert!(!root.join(".maa-updater/transaction.json").exists());
 }
 
+/// 授权摘要与下载包不符时拒绝安装并保留本地项目原状。
+#[test]
+fn damaged_package_hash_is_rejected_before_install() {
+    use std::io::Write;
+
+    let d = ash_fixture();
+    let root = d.path();
+    let p = Project::load(root).unwrap();
+    let store = Store::open(root, &p.project).unwrap();
+    let package_path = store.stage().join("package.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&package_path).unwrap());
+    writer
+        .start_file("payload.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"package bytes").unwrap();
+    writer.finish().unwrap();
+    let asset = Asset {
+        name: "MirrorChyan.zip".into(),
+        incremental_from: None,
+        size: None,
+        sha256: Some("0".repeat(64)),
+        url: "https://example.org/update".into(),
+        api_url: None,
+    };
+
+    let error = store
+        .deploy(&p, "v2", &asset, Source::Mirrorchyan, &|_| {})
+        .unwrap_err();
+
+    assert_eq!(error.code, 7);
+    assert!(error.message.contains("SHA-256"));
+    assert_eq!(Project::load(root).unwrap().current_version, "v1");
+    assert_eq!(fs::read(root.join("agent/main.py")).unwrap(), b"old");
+    assert!(!root.join(".maa-updater/transaction.json").exists());
+    assert!(!root.join(".maa-updater/backup").exists());
+}
+
 /// Windows 打开文件禁止写共享时，项目保持原状。
 #[test]
 #[cfg(windows)]
