@@ -40,7 +40,7 @@ pub fn restore(p: &Project, restore_config: bool) -> Result<()> {
     if state_dir(&p.root)?.is_none() {
         return Err(missing());
     }
-    let store = Store::open(&p.root)?;
+    let store = Store::open(&p.root, &p.project)?;
     let target = snapshot(&p.root)?.ok_or_else(missing)?;
     store
         .restore(p, target, restore_config)

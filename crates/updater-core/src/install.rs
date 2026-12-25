@@ -166,7 +166,7 @@ fn current(path: &Path) -> bool {
 
 impl Store {
     /// 不等锁，批处理和交互入口共享同一把目录锁。
-    pub(crate) fn open(root: &Path) -> Result<Self> {
+    pub(crate) fn open(root: &Path, project: &str) -> Result<Self> {
         let root = root.canonicalize().map_err(disk)?;
         let state = root.join(STATE);
         if state_dir(&root)?.is_none() {
@@ -185,7 +185,7 @@ impl Store {
             state,
             _lock: lock,
         };
-        store.resume()?;
+        store.resume(project)?;
         discard(&store.stage())?;
         fs::create_dir(store.stage()).map_err(disk)?;
         Ok(store)
@@ -351,18 +351,6 @@ impl Store {
             manifest.insert(name.clone(), hash.clone());
             changes.insert(name, Some(hash));
         }
-        // 上游要求整套替换任务和脚本，首次安装也将被移除的旧文件纳入可回滚快照。
-        if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
-            let mut previous = vec![];
-            for folder in ["agent", "resource"] {
-                collect_files(&self.root, folder, &mut previous)?;
-            }
-            for name in previous {
-                if !new_names.contains(&name.to_lowercase()) {
-                    changes.insert(name, None);
-                }
-            }
-        }
         for (name, hash) in self.manifest()? {
             if !new_names.contains(&name.to_lowercase())
                 && !package::config(&name)
@@ -379,23 +367,37 @@ impl Store {
             manifest,
             files: changes,
         };
-        self.change(p, &target, &from, notify)
+        self.change(p, target, &from, notify)
     }
 
     /// 安装和回滚共享提交点，结果验证前的任何失败都回放原文件。
     fn change(
         &self,
         p: &Project,
-        target: &Snapshot,
+        mut target: Snapshot,
         from: &Path,
         notify: &impl Fn(Event),
     ) -> Result<()> {
         if p != &Project::load(&self.root)? || !p.project.eq_ignore_ascii_case(&target.project) {
             return Err(Error::new(8, "项目已变化或备份不属于当前项目，请重新检查"));
         }
-        self.validate(target, from)?;
+        // 安装和回滚都要替换整套任务，旧文件在删除前一并进入反向快照。
+        if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
+            let mut previous = vec![];
+            for folder in ["agent", "resource"] {
+                collect_files(&self.root, folder, &mut previous)?;
+            }
+            let names: std::collections::HashSet<_> =
+                target.files.keys().map(|s| s.to_lowercase()).collect();
+            for name in previous {
+                if !names.contains(&name.to_lowercase()) {
+                    target.files.insert(name, None);
+                }
+            }
+        }
+        self.validate(&target, from)?;
         notify(Event::Step(4));
-        self.capture(p, target)?;
+        self.capture(p, &target)?;
         let journal = self.state.join("transaction.json");
         let mut tx = Transaction {
             committed: false,
@@ -403,18 +405,18 @@ impl Store {
         };
         save(&journal, &tx)?;
         notify(Event::Step(5));
-        let applied = self.apply(target, from).and_then(|_| {
+        let applied = self.apply(&target, from).and_then(|_| {
             notify(Event::Step(6));
-            self.verify(target)?;
+            self.verify(&target)?;
             tx.committed = true;
             save(&journal, &tx)
         });
-        self.resume()?;
+        self.resume(&p.project)?;
         applied.map_err(|e| Error::new(8, format!("安装未完成，已恢复原版本。{e}")))
     }
 
     /// 未提交时恢复，已提交时继续轮换备份，重复中断可再次执行。
-    fn resume(&self) -> Result<()> {
+    fn resume(&self, project: &str) -> Result<()> {
         let journal = self.state.join("transaction.json");
         if !regular(&journal)? {
             return Ok(());
@@ -422,17 +424,28 @@ impl Store {
         let tx: Transaction = read(&journal)?;
         regular(&self.stage())?;
         let before = self.stage().join("before");
+        let backup = self.state.join("backup");
+        let pending = regular(&before)?;
+        let record = if pending {
+            &before
+        } else if tx.committed && regular(&backup)? {
+            &backup
+        } else {
+            return Err(Error::new(9, "缺少待恢复的备份记录"));
+        };
+        let mut snap: Snapshot = read(&record.join("record.json"))?;
+        // 中断可能使 interface.json 不可读，此时仍可用已保存的项目标识恢复。
+        if !snap.project.eq_ignore_ascii_case(project)
+            || Project::load(&self.root).is_ok_and(|p| !p.project.eq_ignore_ascii_case(project))
+        {
+            return Err(Error::new(9, "未完成的更新记录与当前项目不符，已保留现场"));
+        }
         if tx.committed {
-            let backup = self.state.join("backup");
-            if regular(&before)? {
+            if pending {
                 discard(&backup)?;
                 fs::rename(&before, &backup).map_err(disk)?;
-            } else if !regular(&backup)? {
-                return Err(Error::new(9, "缺少待完成的备份记录"));
             }
         } else {
-            regular(&before)?;
-            let mut snap: Snapshot = read(&before.join("record.json"))?;
             if !tx.change_config {
                 snap.files.retain(|name, _| !package::config(name))
             }
@@ -470,7 +483,7 @@ impl Store {
         } else {
             target.files.retain(|name, _| !package::config(name));
         }
-        self.change(p, &target, &self.state.join("backup/files"), &|_| {})
+        self.change(p, target, &self.state.join("backup/files"), &|_| {})
     }
 }
 
@@ -484,11 +497,11 @@ impl Drop for Store {
 }
 
 /// 仅在存在事务时获取写锁，正常启动不创建任何文件。
-pub fn recover(root: &Path) -> Result<bool> {
+pub fn recover(root: &Path, project: &str) -> Result<bool> {
     if let Some(state) = state_dir(root)?
         && regular(&state.join("transaction.json"))?
     {
-        Store::open(root)?;
+        Store::open(root, project)?;
         return Ok(true);
     }
     Ok(false)
@@ -505,7 +518,7 @@ pub fn install(
 ) -> Result<()> {
     p.require_entry()?;
     let hash = asset.checked_hash()?;
-    let store = Store::open(&p.root)?;
+    let store = Store::open(&p.root, &p.project)?;
     let stage = store.stage();
     package::space(&stage, asset.size.unwrap_or(0))?;
     let path = stage.join("package.zip");

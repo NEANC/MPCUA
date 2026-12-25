@@ -189,3 +189,36 @@ fn resident_menu() {
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+/// 其他项目即使遗留同格式的更新记录，也不能被定制版轮换备份或写回文件。
+#[test]
+fn foreign_recovery() {
+    for committed in [false, true] {
+        let dir = fixture(true);
+        let state = dir.path().join(".maa-updater");
+        let before = state.join("staging/before");
+        fs::create_dir_all(before.join("files")).unwrap();
+        fs::create_dir(state.join("backup")).unwrap();
+        fs::write(state.join("backup/keep"), "untouched").unwrap();
+        fs::write(state.join("v3.lock"), "").unwrap();
+        fs::write(
+            state.join("transaction.json"),
+            serde_json::json!({
+                "committed":committed, "change_config":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(before.join("record.json"), r#"{"project":"other","version":"v1","created":0,"manifest":{},"files":{"MaaAshArms.exe":null}}"#).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
+            .arg("-p")
+            .arg(dir.path())
+            .args(["info", "--json"])
+            .output()
+            .unwrap();
+        assert!(dir.path().join("MaaAshArms.exe").exists());
+        assert!(state.join("backup/keep").exists());
+        assert!(state.join("transaction.json").exists());
+        assert!(!run.status.success());
+    }
+}

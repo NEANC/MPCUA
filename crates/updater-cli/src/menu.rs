@@ -345,7 +345,7 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
         if let Err(e) = result {
             eprintln!("提示 · {e}")
         }
-        install::recover(&p.root)?;
+        install::recover(&p.root, &p.project)?;
         p = crate::load_project(&p.root)?;
     }
 }

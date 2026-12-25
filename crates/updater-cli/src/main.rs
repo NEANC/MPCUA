@@ -49,7 +49,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
     if args.command.is_none() && machine {
         return Err(Error::new(2, "--json 需要配合子命令"));
     }
-    if install::recover(&root)? && !machine {
+    if install::recover(&root, "MaaAshArms")? && !machine {
         eprintln!("已处理上次中断的安装事务");
     }
     let p = load_project(&root)?;

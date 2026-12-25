@@ -6,7 +6,7 @@ fn running_updater() {
     if exe.file_name().unwrap() == "MaaUpdater.exe" {
         let root = exe.parent().unwrap();
         let p = Project::load(root).unwrap();
-        let store = Store::open(root).unwrap();
+        let store = Store::open(root, &p.project).unwrap();
         let new = store.stage().join("new");
         fs::create_dir(&new).unwrap();
         fs::write(new.join("interface.json"), pi(2)).unwrap();
@@ -66,7 +66,7 @@ fn ash_arms_first_install() {
         fs::write(file, "before").unwrap();
     }
     let p = Project::load(root).unwrap();
-    let store = Store::open(root).unwrap();
+    let store = Store::open(root, &p.project).unwrap();
     let dest = store.stage().join("new");
     fs::create_dir_all(dest.join("resource")).unwrap();
     fs::write(dest.join("interface.json"), pi(2)).unwrap();
@@ -91,12 +91,16 @@ fn ash_arms_first_install() {
         fs::read(root.join("config/maa_pi_config.json")).unwrap(),
         b"old"
     );
+    fs::write(root.join("agent/generated.py"), "after").unwrap();
     rollback::restore(&Project::load(root).unwrap(), false).unwrap();
     for name in old {
         assert_eq!(fs::read(root.join(name)).unwrap(), b"before");
     }
     assert!(!root.join("resource/new.json").exists());
+    assert!(!root.join("agent/generated.py").exists());
     assert_eq!(fs::read(root.join("user.txt")).unwrap(), b"before");
+    rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+    assert_eq!(fs::read(root.join("agent/generated.py")).unwrap(), b"after");
 }
 
 /// 建立独立的可识别项目。
@@ -121,7 +125,7 @@ fn pi(v: u8) -> String {
 /// 直接准备已验包目录，在文件事务边界注入测试数据。
 fn upgrade(root: &Path, v: u8, notify: &impl Fn(Event)) -> Result<()> {
     let p = Project::load(root)?;
-    let store = Store::open(root)?;
+    let store = Store::open(root, &p.project)?;
     let dest = store.stage().join("new");
     fs::create_dir(&dest).unwrap();
     let mut files = vec!["interface.json".to_owned(), "MaaPiCli.exe".to_owned()];
@@ -169,8 +173,8 @@ fn reversible() {
 fn lock_and_tamper() {
     let d = fixture();
     let root = d.path();
-    let store = Store::open(root).unwrap();
-    assert!(Store::open(root).is_err());
+    let store = Store::open(root, "demo").unwrap();
+    assert!(Store::open(root, "demo").is_err());
     drop(store);
     upgrade(root, 2, &|_| {}).unwrap();
     fs::write(
@@ -201,10 +205,11 @@ fn interrupted() {
         })
     });
     assert!(result.is_err());
-    assert!(recover(root).unwrap());
+    fs::write(root.join("interface.json"), "corrupt").unwrap();
+    assert!(recover(root, "demo").unwrap());
     assert_eq!(Project::load(root).unwrap().current_version, "v2");
     assert_eq!(rollback::info(root).unwrap().unwrap().version, "v1");
-    assert!(!recover(root).unwrap());
+    assert!(!recover(root, "demo").unwrap());
 }
 
 /// 模拟安装后验证失败，未提交的文件应全部恢复。
