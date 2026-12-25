@@ -66,6 +66,14 @@ fn ash_arms_first_install() {
         fs::write(file, "before").unwrap();
     }
     let p = Project::load(root).unwrap();
+    save_settings(
+        &p,
+        &Settings {
+            threads: 8,
+            ..Settings::default()
+        },
+    )
+    .unwrap();
     let store = Store::open(root, &p.project).unwrap();
     let dest = store.stage().join("new");
     fs::create_dir_all(dest.join("resource")).unwrap();
@@ -101,6 +109,7 @@ fn ash_arms_first_install() {
     assert_eq!(fs::read(root.join("user.txt")).unwrap(), b"before");
     rollback::restore(&Project::load(root).unwrap(), false).unwrap();
     assert_eq!(fs::read(root.join("agent/generated.py")).unwrap(), b"after");
+    assert_eq!(load_settings(root).unwrap().threads, 8);
 }
 
 /// 建立独立的可识别项目。
@@ -166,6 +175,22 @@ fn reversible() {
     assert_eq!(fs::read(d.join("user.txt")).unwrap(), b"private");
     assert_eq!(Project::load(d).unwrap().current_version, "v3");
     assert!(!d.join("special.bin").exists());
+}
+
+/// 写菜单设置与安装互斥，且不触碰已有暂存文件。
+#[test]
+fn settings_only_lock_state() {
+    let d = fixture();
+    let p = Project::load(d.path()).unwrap();
+    let store = Store::open(&p.root, &p.project).unwrap();
+    assert!(save_settings(&p, &Settings::default()).is_err());
+    let staging = store.stage();
+    drop(store);
+    fs::create_dir(&staging).unwrap();
+    let file = staging.join("keep");
+    fs::write(&file, b"pending").unwrap();
+    save_settings(&p, &Settings::default()).unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"pending");
 }
 
 /// 排斥并发写入且拒绝被修改的备份。

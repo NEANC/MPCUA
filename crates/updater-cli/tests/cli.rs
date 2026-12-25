@@ -84,7 +84,7 @@ fn unattended() {
     assert!(!dir.path().join(".maa-updater").exists());
 }
 
-/// 从其他工作目录运行同目录部署的程序，修改会话设置后回到主菜单。
+/// 从其他工作目录运行同目录部署的程序，修改常用设置后回到主菜单。
 #[test]
 fn bundled_menu() {
     use std::{io::Write, process::Stdio};
@@ -112,6 +112,7 @@ fn bundled_menu() {
         "[1] 检查更新",
         "[2] 指定版本",
         "[3] 回滚版本",
+        "常用设置（自动保存，CDK 仅本次有效）",
         "[4] GitHub 代理",
         "[5] 输入或更换 CDK",
         "[6] 更新来源      GitHub",
@@ -128,12 +129,67 @@ fn bundled_menu() {
     }
     assert!(!text.contains("更新设置") && !text.contains("MirrorChyan 管理"));
     assert!(!text.contains("127.0.0.1:31088"));
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
         "MaaAshArmsUpdater 1.0.0"
     );
+}
+
+/// 菜单设置跨进程生效，密钥不落盘，重置和无效配置都能回到默认值。
+#[test]
+fn persistent_settings() {
+    use std::{io::Write, process::Stdio};
+    let dir = fixture(true);
+    let settings = dir.path().join(".maa-updater/settings.json");
+    let run = |keys: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
+            .arg("-p")
+            .arg(dir.path())
+            .env("MAAASHARMS_MIRRORCHYAN_CDK", "private")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(keys).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!text.contains("private"));
+        text
+    };
+    run(b"4\n0\n6\n0\n7\n0\n8\n0\n8\n33\n0\n");
+    assert!(!dir.path().join(".maa-updater").exists());
+    run(b"4\nhttp://127.0.0.1:10809\n6\n2\n7\n1\n8\n12\n0\n");
+    let stored: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({"proxy":"http://127.0.0.1:10809","source":"github","channel":"stable","threads":12})
+    );
+    assert!(!dir.path().join(".maa-updater/backup").exists());
+    let text = run(b"R\n0\n");
+    for word in [
+        "手动指定",
+        "更新来源      GitHub",
+        "更新频道      正式版",
+        "下载线程      12",
+    ] {
+        assert!(text.contains(word), "缺少 {word}");
+    }
+    let defaults = run(b"0\n");
+    assert!(defaults.contains("跟随系统环境") && defaults.contains("下载线程      4"));
+    for invalid in [
+        r#"{"threads":33}"#,
+        r#"{"proxy":"http://user:private@localhost"}"#,
+        "{",
+    ] {
+        fs::write(&settings, invalid).unwrap();
+        let output = run(b"0\n");
+        assert!(output.contains("使用默认设置") && output.contains("下载线程      4"));
+        assert_eq!(fs::read_to_string(&settings).unwrap(), invalid);
+    }
 }
 
 /// 空目录或只有 PI 时，即使指定标签、代理和自动确认也不能开始下载。

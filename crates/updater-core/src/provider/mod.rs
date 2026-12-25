@@ -6,11 +6,11 @@ mod tests;
 
 use crate::{Error, Project, Result, version};
 use reqwest::{Url, blocking::Client, redirect::Policy};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
     Stable,
@@ -30,7 +30,7 @@ impl Channel {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     #[default]
@@ -39,7 +39,8 @@ pub enum Source {
     Mirrorchyan,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub channel: Channel,
     pub source: Source,
@@ -48,7 +49,7 @@ pub struct Settings {
     pub proxy: Option<String>,
 }
 impl Default for Settings {
-    /// 每次运行使用相同初始设置。
+    /// 菜单首次启动、重置和命令行共用的默认值。
     fn default() -> Self {
         Self {
             channel: Channel::default(),

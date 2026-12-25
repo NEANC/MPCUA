@@ -97,7 +97,7 @@ fn channel(c: Channel) -> &'static str {
 }
 
 /// 从主界面直接修改单项设置，取消或输入错误时保留原值。
-fn setting(choice: &str, s: &mut Settings) -> Result<()> {
+fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
     match choice {
         "4" => {
             println!("GitHub 代理示例  http://127.0.0.1:10809 或 socks5://127.0.0.1:10809");
@@ -130,11 +130,14 @@ fn setting(choice: &str, s: &mut Settings) -> Result<()> {
         }
         "8" => match ask("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
             Ok(n @ 1..=32) => s.threads = n,
-            Ok(0) => (),
-            _ => println!("请填写 1～32 之间的整数"),
+            Ok(0) => return Ok(()),
+            _ => return Err(Error::new(2, "请填写 1～32 之间的整数")),
         },
         "r" => *s = Settings::default(),
-        _ => println!("请输入菜单编号或快捷键"),
+        _ => return Err(Error::new(2, "请输入菜单编号或快捷键")),
+    }
+    if let Err(e) = install::save_settings(p, s) {
+        eprintln!("提示 · 设置未保存，仅本次运行有效。{e}");
     }
     Ok(())
 }
@@ -274,6 +277,10 @@ fn update(p: &Project, session: &mut Session, specific: bool) -> Result<()> {
 pub fn run(mut p: Project, key: String) -> Result<()> {
     let mut session = Session {
         key,
+        settings: install::load_settings(&p.root).unwrap_or_else(|e| {
+            eprintln!("提示 · {e}，使用默认设置。");
+            Settings::default()
+        }),
         ..Default::default()
     };
     loop {
@@ -303,7 +310,7 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
              \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
              \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n\
              \n  [1] 检查更新    [2] 指定版本    [3] 回滚版本\n\
-             \n  常用设置（仅本次运行有效）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
+             \n  常用设置（自动保存，CDK 仅本次有效）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
              \n  [9] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
              \n  更新前请退出 MaaAshArms。\n",
             env!("CARGO_PKG_VERSION"),
@@ -330,7 +337,7 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
                 Ok(())
             }
             "0" => return Ok(()),
-            choice => setting(choice, &mut session.settings),
+            choice => setting(&p, choice, &mut session.settings),
         };
         if let Err(e) = result {
             eprintln!("提示 · {e}")
