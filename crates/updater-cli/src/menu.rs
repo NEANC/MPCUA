@@ -34,6 +34,8 @@ pub fn read_key() -> Result<Zeroizing<String>> {
         .authorize()
         .map_err(|_| Error::new(11, "请在交互终端输入 CDK"))?;
     let config = rpassword::ConfigBuilder::new()
+        // 通过 Rust 的 Unicode 终端输出提示和星号，避免 CONOUT$ 按本地代码页解码 UTF-8。
+        .output_writer(io::stdout())
         .password_feedback_mask('*')
         .build();
     let key = Zeroizing::new(
@@ -241,6 +243,8 @@ fn cdk_autosave() {
     session.key = String::from("private-first").into();
     session.storage = CdkStorage::Entered;
     session.checked_cdk(&p, until);
+    assert!(matches!(session.storage, CdkStorage::Saved));
+    assert_eq!(session.cdk_info().0, "有效");
     assert_eq!(
         credentials::load(&p.root).unwrap().unwrap().as_str(),
         "private-first"
@@ -252,8 +256,10 @@ fn cdk_autosave() {
     session.key = String::from("private-second").into();
     session.storage = CdkStorage::Entered;
     session.checked_cdk(&p, Some(1));
+    assert!(matches!(session.storage, CdkStorage::Entered));
     assert_eq!(std::fs::read(&file).unwrap(), original);
     session.checked_cdk(&p, until);
+    assert!(matches!(session.storage, CdkStorage::Saved));
     assert_eq!(
         credentials::load(&p.root).unwrap().unwrap().as_str(),
         "private-second"
