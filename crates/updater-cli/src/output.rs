@@ -4,6 +4,25 @@ use updater_core::{
     provider::{Release, Source},
 };
 
+/// 按包大小选择合适的二进制单位。
+pub fn download_size(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "大小未知".into(),
+        Some(n) if n < 1024 => format!("{n} B"),
+        Some(n) if n < 1048576 => format!("{:.2} KiB", n as f64 / 1024.),
+        Some(n) => format!("{:.2} MiB", n as f64 / 1048576.),
+    }
+}
+
+/// 小型增量包不能显示为零，缺少文件大小时不估算。
+#[test]
+fn download_size_labels() {
+    assert_eq!(download_size(None), "大小未知");
+    assert_eq!(download_size(Some(512)), "512 B");
+    assert_eq!(download_size(Some(48_756)), "47.61 KiB");
+    assert_eq!(download_size(Some(107_292_254)), "102.32 MiB");
+}
+
 /// 显示目标版本、下载信息和短更新日志。
 pub fn preview(p: &Project, r: &Release) {
     println!(
@@ -16,9 +35,7 @@ pub fn preview(p: &Project, r: &Release) {
         println!(
             "  {}    {}    {}",
             a.name,
-            a.size
-                .map(|n| format!("{:.2} MB", n as f64 / 1048576.))
-                .unwrap_or_else(|| "大小未知".into()),
+            download_size(a.size),
             if a.sha256.is_some() {
                 "SHA-256"
             } else {

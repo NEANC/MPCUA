@@ -386,7 +386,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             CdkStorage::Saved => "已加密保存（当前用户）",
         };
         println!(
-            "\n  MaaAshArmsUpdater v{}  ·  灰烬战线小助手整包更新\n\
+            "\n  MaaAshArmsUpdater v{}  ·  灰烬战线小助手更新器\n\
              \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
              \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
              \n  [1] 检查更新    [2] 指定版本    [3] 回滚版本\n\

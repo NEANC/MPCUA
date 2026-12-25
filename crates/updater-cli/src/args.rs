@@ -9,7 +9,7 @@ use updater_core::{
 #[command(
     name = "MaaAshArmsUpdater",
     version,
-    about = "灰烬战线小助手 Windows x64 整包更新器 · 请先退出 MaaAshArms"
+    about = "灰烬战线小助手 Windows x64 更新器 · MirrorChyan 支持增量和全量，GitHub 使用全量包"
 )]
 pub struct Args {
     /// 项目根目录，默认使用更新器所在目录

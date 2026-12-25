@@ -185,16 +185,28 @@ impl Session {
             r.select(name)?
         };
         chosen.checked_hash()?;
+        let incremental = chosen.is_incremental();
         let downgrade = version::newer(&p.current_version, &r.tag)?;
         if !mode.machine {
             if downgrade {
                 eprintln!("警告 · 正在降级，当前配置可能不兼容旧版本。")
             }
+            let scope = if incremental {
+                "按清单增删和替换文件，保留未变更的资源。"
+            } else {
+                "替换 MXU 和整套 agent、resource，这两个目录的自定义文件会移除。"
+            };
             println!(
-                "  安装目录    {}\n  更新来源    {}\n  发行包      {}\n  请先退出 MaaAshArms。整包将替换 MXU、resource 和 agent，保留配置与日志。",
+                "  安装目录    {}\n  更新来源    {}\n  发行包      {}\n  更新方式    {} · {}\n  {scope}\n  保留配置与日志。请先退出 MaaAshArms。",
                 directory(p),
                 source(r.source),
-                chosen.name
+                chosen.name,
+                if incremental {
+                    "增量更新"
+                } else {
+                    "全量更新"
+                },
+                download_size(chosen.size)
             );
         }
         mode.confirm(&format!(
@@ -212,6 +224,7 @@ impl Session {
                 json!({"status":"updated","project":p.project,"current_version":actual.current_version,
                 "target_version":r.tag,"backup_version":p.current_version,"downgrade":downgrade,
                 "channel":self.settings.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
+                "update_type":if incremental {"incremental"}else{"full"},"filesize":chosen.size,
                 "expiry":r.expires.map(|t|cdk_expiry(Some(t)).1),"warnings":warnings,"error":null})
             );
         } else {

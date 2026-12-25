@@ -1,6 +1,6 @@
 # MaaAshArms 临时更新器
 
-在 [MaaAshArms](https://github.com/melancholyFishAndWater/MaaAshArms) 内置更新不可用时，使用本分支的 `MaaAshArmsUpdater.exe` 更新 **Windows x64 桌面整包**。更新包含 MXU、MaaFramework、Python 运行时和任务资源。运行更新器无需安装 Rust 或 Python。
+在 [MaaAshArms](https://github.com/melancholyFishAndWater/MaaAshArms) 内置更新不可用时，使用本分支的 `MaaAshArmsUpdater.exe` 更新 **Windows x64 桌面版**，包括 MXU、MaaFramework、Python 运行时和任务资源。运行更新器无需安装 Rust 或 Python。
 
 ## 使用
 
@@ -12,18 +12,25 @@
 
 菜单修改的 GitHub 代理、来源、频道和线程数会自动保存到客户端目录下的 `.maa-updater/settings.json`，下次打开菜单时恢复。更新和回滚不会覆盖它。CDK 和有效期不写入此文件。命令行子命令独立使用参数和默认值，不读写菜单设置或已保存的 CDK。
 
-默认使用 Beta 频道，可获取内测版和正式版。按 [上游更新说明](https://github.com/melancholyFishAndWater/MaaAshArms/blob/main/docs/zh_cn/manual/updates.md)，`resource/`、`agent/` 和 `interface.json` 会整体替换，**这两处目录内的自定义文件也会移除**。请先另存手工改动。`config/`、`debug/`、`logs/` 和本更新器会保留。
+默认使用 Beta 频道，可获取内测版和正式版。安装确认页会显示实际来源、包型和下载大小。两种更新均保留 `config/`、`debug/`、`logs/` 和本更新器。
+
+| 来源 | 更新方式 | 对本地文件的影响 |
+| --- | --- | --- |
+| MirrorChyan | 可用时增量，服务端也可能返回全量 | 增量只按 `changes.json` 新增、替换、删除文件和目录。未变更文件保留，含其他文件的旧目录不会递归删除。 |
+| GitHub | 始终全量，包括指定版本和自动回退 | 两个来源的全量包都按 [上游更新说明](https://github.com/melancholyFishAndWater/MaaAshArms/blob/main/docs/zh_cn/manual/updates.md) 替换 `resource/`、`agent/` 和 `interface.json`，**会移除这两个目录中的自定义文件**。 |
+
+手动修改过的文件如被列为替换或删除项，仍会被更新。请提前另存重要改动。客户端文件缺失、手动混装过其他版本或增量校验失败时，按 `2` 选择相应版本，通过 GitHub 全量安装。
 
 ## 备份与回滚
 
-更新器先核对 SHA-256、ZIP、项目名称、版本、入口和 x64 运行环境。通过检查后，在替换文件前自动备份。只查版本或下载失败不会替换已有备份。
+更新器先用本次下载源提供的 SHA-256 核对 ZIP，再解压到临时目录，检查文件路径、项目和版本。增量包还要核对本地基线、清单路径和包内增改文件。替换前自动备份，安装后验证结果。只查版本或下载失败不会替换已有备份。
 
-首次使用更新器时，任务目录之外且新包未包含的文件会保留。后续更新仅清理上次发行清单内、内容未被修改的过期文件。
+首次全量更新会保留任务目录之外且新包未包含的文件。后续全量更新在这些位置只清理上次发行清单内、内容未被修改的过期文件。
 
 备份位于 `MaaAshArms.exe` 同目录下的 `.maa-updater/backup/`，只保留最近一次成功更新或回滚前的状态。
 
-- `files/` 按原路径保存将被覆盖或删除的旧文件，包括客户端、运行库、`interface.json`、`agent/` 和 `resource/`，并保存整个 `config/`。日志和调试文件留在原处。
-- `record.json` 记录项目、版本、备份时间、文件路径和 SHA-256。原本不存在的文件会被标记，回滚时可移除本次新增的文件。
+- `files/` 按原路径保存将被覆盖或删除的旧文件，并保存整个 `config/`。增量更新时不会重复备份未变更的程序和资源。日志和调试文件留在原处。
+- `record.json` 记录项目、版本、备份时间、文件路径和 SHA-256。增量备份还记录适用版本和目录状态，回滚只撤销这次增量涉及的文件与目录。请使用支持增量的更新器回滚。新版也能读取旧版全量备份。
 
 退出客户端后按 `3` 查看备份版本和时间。选 `1` 离线回滚程序并保留当前配置，选 `2` 同时还原备份时的配置，**会覆盖后续修改并删除后来新增的配置文件**。回滚成功后，刚才的版本成为新备份，可再次回滚切回。
 
@@ -37,7 +44,9 @@
 
 ## 更新源
 
-本项目的 [镜像发布流程](https://github.com/melancholyFishAndWater/MaaAshArms/blob/main/.github/workflows/mirrorchyan_release.yml) 使用 `MaaAshArms` 多平台资源。更新器请求 `windows/amd64`。自动模式先用空 CDK 查询版本，镜像检测失败时通过 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases) 查版本。确认下载后，更新器用单连接下载镜像整包。没有 CDK 或授权失败时，自动模式只尝试同标签的 GitHub 包。完整性校验失败即停止。
+本项目的 [镜像发布流程](https://github.com/melancholyFishAndWater/MaaAshArms/blob/main/.github/workflows/mirrorchyan_release.yml) 使用 `MaaAshArms` 多平台资源。更新器请求 `windows/amd64`，在 `current_version` 中传入本地版本。按照 [下载与安装](https://github.com/MirrorChyan/docs/blob/main/Integration.md#下载与安装) 和 [增量更新指南](https://github.com/MirrorChyan/docs/blob/main/Incremental.md)，以授权响应中的 `update_type` 决定包型，使用同一响应的地址和摘要，单连接下载。链接过期请重新检查更新。
+
+菜单检查和 `check` 使用空 CDK。用户确认下载后才申请一次链接。给 `update --yes` 提供 CDK 时，一次请求即可获取版本与可用的下载链接。自动模式下，镜像检查失败且尚未选定版本时通过 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases) 查版本。已选定版本后，缺少 CDK、镜像未提供链接或授权失败只尝试同标签的 GitHub 全量包。校验失败立即停止。
 
 按 `5` 输入 CDK 时每个字符显示为 `*`，回车后显示接收的字符数并自动查询一次状态和有效期，留空回车取消。**输入后自动查询、按 `C` 手动查询和申请下载链接都可能消耗当日下载额度。** 返回主菜单不会重复查询。错误码见 [MirrorChyan 文档](https://github.com/MirrorChyan/docs/blob/main/ErrorCode.md)。
 
@@ -65,7 +74,7 @@
 
 `check`、`versions` 和 `update` 可用 `--proxy` 指定 GitHub 代理，或用 `--no-proxy` 让 GitHub 直连。`cdk check` 不接受代理参数。
 
-`check` 有更新时返回 `10`，无需更新时返回 `0`。脚本中 `--yes` 会跳过确认。`--source mirrorchyan` 只使用镜像，下载需要 CDK。`update --tag` 使用 GitHub 指定版本，允许降级，旧版可能无法读取新版配置。更多参数见 `--help`。
+`check` 有更新时返回 `10`，无需更新时返回 `0`。脚本中 `--yes` 会跳过确认。`--source mirrorchyan` 只使用镜像，下载需要 CDK。`update --tag` 使用 GitHub 指定版本，允许降级，旧版可能无法读取新版配置。`update --json` 安装成功后返回 `update_type`（`incremental` 或 `full`）和 `filesize`（字节，未知时为 `null`）。更多参数见 `--help`。
 
 ## 本地构建
 

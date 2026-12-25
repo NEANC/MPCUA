@@ -128,6 +128,7 @@ fn bundled_menu() {
         assert!(text.contains(word), "缺少 {word}")
     }
     assert!(!text.contains("更新设置") && !text.contains("MirrorChyan 管理"));
+    assert!(text.contains("MirrorChyan 优先") && !text.contains("整包更新"));
     assert!(!text.contains("127.0.0.1:31088"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     let version = Command::new(exe).arg("--version").output().unwrap();
