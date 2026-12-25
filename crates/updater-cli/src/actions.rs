@@ -7,12 +7,23 @@ use updater_core::{
     provider::{Provider, Release, Settings, Source},
     rollback, version,
 };
+use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub struct Session {
     pub settings: Settings,
-    pub key: String,
+    pub key: Zeroizing<String>,
+    pub storage: CdkStorage,
     pub cdk: CdkStatus,
+}
+
+#[derive(Default)]
+pub enum CdkStorage {
+    #[default]
+    Temporary,
+    Entered,
+    #[cfg(windows)]
+    Saved,
 }
 
 #[derive(Default)]
@@ -81,10 +92,28 @@ pub fn checked(
 }
 
 impl Session {
+    /// 只保存用户在菜单中输入并验证成功的值，失败后仍可在本次会话使用。
+    pub fn checked_cdk(&mut self, project: &Project, until: Option<i64>) {
+        self.cdk = CdkStatus::Checked(until);
+        #[cfg(windows)]
+        if matches!(self.storage, CdkStorage::Entered)
+            && !until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp())
+        {
+            match install::credentials::save(project, &self.key) {
+                Ok(()) => self.storage = CdkStorage::Saved,
+                Err(e) => eprintln!("提示 · 本次 CDK 未保存，按 C 重新查询后可重试。{e}"),
+            }
+        }
+    }
+
     /// 每次显示时重新判断时间，查询失败后不再展示旧 CDK 的有效期。
     pub fn cdk_info(&self) -> (&str, String) {
         match &self.cdk {
             _ if self.key.is_empty() => ("未设置", "—".into()),
+            #[cfg(windows)]
+            CdkStatus::Unchecked if matches!(self.storage, CdkStorage::Saved) => {
+                ("已从本机加载", "按 C 查询".into())
+            }
             CdkStatus::Unchecked => ("已设置（未验证）", "尚未查询".into()),
             CdkStatus::Failed(reason) => (reason, "未知".into()),
             CdkStatus::Checked(until) => cdk_expiry(*until),
@@ -123,7 +152,7 @@ impl Session {
             print_warnings(&warnings)
         }
         if r.source == Source::Mirrorchyan {
-            self.cdk = CdkStatus::Checked(r.expires);
+            self.checked_cdk(p, r.expires);
             if !mode.machine {
                 println!("CDK 有效期    {}", cdk_expiry(r.expires).1)
             }
@@ -175,14 +204,14 @@ impl Session {
             r.tag
         ))?;
         let progress = progress(chosen.size, mode.machine);
-        install::install(p, &r.tag, chosen, r.source, s, &progress)?;
+        install::install(p, &r.tag, chosen, r.source, &self.settings, &progress)?;
         let actual = Project::load(&p.root)?;
         if mode.machine {
             println!(
                 "{}",
                 json!({"status":"updated","project":p.project,"current_version":actual.current_version,
                 "target_version":r.tag,"backup_version":p.current_version,"downgrade":downgrade,
-                "channel":s.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
+                "channel":self.settings.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
                 "expiry":r.expires.map(|t|cdk_expiry(Some(t)).1),"warnings":warnings,"error":null})
             );
         } else {

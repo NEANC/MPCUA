@@ -13,14 +13,15 @@ use updater_core::{
     provider::{Channel, Provider, Source},
     rollback, version,
 };
+use zeroize::Zeroizing;
 
 /// 提取一次环境凭据。只在 main 起始处、创建线程和子进程之前调用。
-fn take_key() -> String {
+fn take_key() -> Zeroizing<String> {
     const NAME: &str = "MAAASHARMS_MIRRORCHYAN_CDK";
-    let key = env::var(NAME).unwrap_or_default().trim().to_owned();
+    let key = Zeroizing::new(env::var(NAME).unwrap_or_default());
     // SAFETY: Windows 允许修改进程环境，此处尚未启动工作线程。
     unsafe { env::remove_var(NAME) }
-    key
+    key.trim().to_owned().into()
 }
 
 /// 仅允许定制版操作目标客户端，避免误用其他项目声明的镜像。
@@ -36,7 +37,7 @@ fn load_project(root: &std::path::Path) -> Result<Project> {
 }
 
 /// 依据程序位置解析项目，路径参数优先。
-fn run(args: Args, mut key: String) -> Result<u8> {
+fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
     let root = match args.project {
         Some(path) => path,
         None => env::current_exe()

@@ -16,6 +16,7 @@ indicatif = "0.18"
 rpassword = "7"
 ctrlc = "3"
 chrono.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

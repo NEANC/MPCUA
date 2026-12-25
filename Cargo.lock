@@ -1510,6 +1510,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "updater-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -1518,6 +1519,7 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "fs2",
+ "getrandom",
  "jsonc-parser",
  "reqwest",
  "self-replace",
@@ -1527,6 +1529,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 

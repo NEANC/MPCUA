@@ -18,3 +18,8 @@ chrono.workspace = true
 fs2 = "0.4"
 
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+zeroize.workspace = true

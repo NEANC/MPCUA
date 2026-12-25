@@ -193,6 +193,39 @@ fn settings_only_lock_state() {
     assert_eq!(fs::read(file).unwrap(), b"pending");
 }
 
+/// 验证实际 DPAPI 往返、重复保存随机性、损坏拒绝和项目锁。
+#[test]
+#[cfg(windows)]
+fn protected_cdk() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let file = p.root.join(".maa-updater/credentials.dat");
+    let key = "private-dummy-cdk-for-local-tests";
+    assert!(credentials::load(&p.root).unwrap().is_none());
+    credentials::clear(&p.root).unwrap();
+    assert!(!p.root.join(".maa-updater").exists());
+    credentials::save(&p, key).unwrap();
+    let original = fs::read(&file).unwrap();
+    assert!(!original.windows(key.len()).any(|s| s == key.as_bytes()));
+    assert_eq!(credentials::load(&p.root).unwrap().unwrap().as_str(), key);
+    credentials::save(&p, key).unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    assert_ne!(
+        &original[..credentials::HEADER_LEN],
+        &bytes[..credentials::HEADER_LEN]
+    );
+    let store = Store::open(&p.root, &p.project).unwrap();
+    assert!(credentials::save(&p, "private-other").is_err());
+    assert!(credentials::clear(&p.root).is_err());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    drop(store);
+    bytes[credentials::HEADER_LEN - 1] ^= 1;
+    fs::write(&file, bytes).unwrap();
+    assert!(credentials::load(&p.root).is_err());
+    credentials::clear(&p.root).unwrap();
+    assert!(!file.exists());
+}
+
 /// 排斥并发写入且拒绝被修改的备份。
 #[test]
 fn lock_and_tamper() {

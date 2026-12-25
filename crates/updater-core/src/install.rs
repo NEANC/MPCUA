@@ -1,4 +1,6 @@
 //! 项目级互斥、备份和可重入的文件事务。
+#[cfg(windows)]
+pub mod credentials;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -92,14 +94,21 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .map_err(|_| Error::new(8, "更新记录损坏，已保留现场"))
 }
 
-/// 在目标同目录同步内容，再一次重命名提交。
-fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+/// 在目标同目录同步内容，再一次重命名提交，失败时保留原文件。
+fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     regular(path)?;
     let mut file = NamedTempFile::new_in(path.parent().unwrap()).map_err(disk)?;
-    serde_json::to_writer(&mut file, value).map_err(|_| Error::new(8, "无法写入事务记录"))?;
+    write(file.as_file_mut())?;
     file.as_file().sync_all().map_err(disk)?;
     file.persist(path).map_err(|e| disk(e.error))?;
     Ok(())
+}
+
+/// 将更新记录或菜单设置序列化为 JSON。
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_atomic(path, |file| {
+        serde_json::to_writer(file, value).map_err(|_| Error::new(8, "无法写入事务记录"))
+    })
 }
 
 /// 只读加载本项目的菜单设置，不存在时不创建状态目录。

@@ -1,5 +1,5 @@
 use crate::{
-    actions::{self, CdkStatus, Mode, Session},
+    actions::{self, CdkStatus, CdkStorage, Mode, Session},
     output::*,
 };
 use std::io::{self, Write};
@@ -8,6 +8,7 @@ use updater_core::{
     provider::{Channel, Provider, Release, Settings, Source, validate_proxy},
     rollback,
 };
+use zeroize::Zeroizing;
 
 /// 只有明确同意才继续。
 pub fn confirm(question: &str) -> Result<()> {
@@ -24,24 +25,23 @@ pub fn confirm(question: &str) -> Result<()> {
 }
 
 /// 用星号反馈输入进度，确认时只显示去除首尾空白后的字符数。
-pub fn read_key() -> Result<String> {
+pub fn read_key() -> Result<Zeroizing<String>> {
     Mode::default()
         .authorize()
         .map_err(|_| Error::new(11, "请在交互终端输入 CDK"))?;
     let config = rpassword::ConfigBuilder::new()
         .password_feedback_mask('*')
         .build();
-    let key = rpassword::prompt_password_with_config("请输入 CDK（回车确认，留空取消） > ", config)
-        .map_err(|_| Error::new(11, "无法隐藏输入"))?;
+    let key = Zeroizing::new(
+        rpassword::prompt_password_with_config("请输入 CDK（回车确认，留空取消） > ", config)
+            .map_err(|_| Error::new(11, "无法隐藏输入"))?,
+    );
     let key = key.trim();
     if key.is_empty() {
         return Err(Error::new(130, "已取消输入"));
     }
-    println!(
-        "已接收 CDK（{} 个字符，仅本次会话有效）",
-        key.chars().count()
-    );
-    Ok(key.to_owned())
+    println!("已接收 CDK（{} 个字符）", key.chars().count());
+    Ok(key.to_owned().into())
 }
 
 /// 从终端读取一行，关闭输入时结束交互。
@@ -149,8 +149,13 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
     }
     if enter {
         println!("回车后自动查询 CDK 状态，可能消耗一次当日下载额度。");
+        #[cfg(windows)]
+        println!("验证成功后自动加密保存到本机，按 X 可清除。");
         match read_key() {
-            Ok(key) => session.key = key,
+            Ok(key) => {
+                session.key = key;
+                session.storage = CdkStorage::Entered;
+            }
             Err(e) => {
                 eprintln!("提示 · {e}，CDK 保持不变");
                 return Ok(());
@@ -165,12 +170,26 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
     }
     println!("正在查询 CDK 状态...");
     let settings = &session.settings;
-    session.cdk = match Provider::new(settings)
-        .and_then(|api| api.check_cdk(p, settings.channel, &session.key))
-    {
-        Ok(until) => CdkStatus::Checked(until),
-        Err(e) => CdkStatus::Failed(e.message),
-    };
+    match Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &session.key)) {
+        Ok(until) => session.checked_cdk(p, until),
+        Err(e) => session.cdk = CdkStatus::Failed(e.message),
+    }
+    Ok(())
+}
+
+/// 先清空当前会话，磁盘删除失败时明确提示，避免误认为已彻底清除。
+fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
+    session.key = Default::default();
+    session.cdk = CdkStatus::Unchecked;
+    session.storage = CdkStorage::Temporary;
+    #[cfg(windows)]
+    install::credentials::clear(&p.root).map_err(|e| {
+        Error::new(
+            11,
+            format!("本次 CDK 已清空，但本机凭据未删除，下次可能重新加载。{e}"),
+        )
+    })?;
+    println!("已清除 CDK");
     Ok(())
 }
 
@@ -193,6 +212,47 @@ fn rollback_menu(p: &Project) -> Result<()> {
         "2" => actions::restore(p, true, Mode::default()),
         _ => Ok(()),
     }
+}
+
+/// 仅自动保存菜单输入且已验证的 CDK，环境变量、过期值及重复查询不改写凭据。
+#[test]
+#[cfg(windows)]
+fn cdk_autosave() {
+    use updater_core::install::credentials;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("interface.json"),
+        r#"{"interface_version":2,"name":"demo","github":"x/p","version":"v1"}"#,
+    )
+    .unwrap();
+    let p = Project::load(dir.path()).unwrap();
+    let mut session = Session {
+        key: String::from("private-env").into(),
+        ..Session::default()
+    };
+    let until = Some(chrono::Utc::now().timestamp() + 3600);
+    session.checked_cdk(&p, until);
+    assert!(credentials::load(&p.root).unwrap().is_none());
+    session.key = String::from("private-first").into();
+    session.storage = CdkStorage::Entered;
+    session.checked_cdk(&p, until);
+    assert_eq!(
+        credentials::load(&p.root).unwrap().unwrap().as_str(),
+        "private-first"
+    );
+    let file = p.root.join(".maa-updater/credentials.dat");
+    let original = std::fs::read(&file).unwrap();
+    session.checked_cdk(&p, until);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    session.key = String::from("private-second").into();
+    session.storage = CdkStorage::Entered;
+    session.checked_cdk(&p, Some(1));
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    session.checked_cdk(&p, until);
+    assert_eq!(
+        credentials::load(&p.root).unwrap().unwrap().as_str(),
+        "private-second"
+    );
 }
 
 /// 浏览 GitHub 的整页发行记录，允许直接输入标签。
@@ -274,7 +334,7 @@ fn update(p: &Project, session: &mut Session, specific: bool) -> Result<()> {
 }
 
 /// 保留滚动记录。返回主菜单时先检查上次事务并重新读取本地 PI。
-pub fn run(mut p: Project, key: String) -> Result<()> {
+pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
     let mut session = Session {
         key,
         settings: install::load_settings(&p.root).unwrap_or_else(|e| {
@@ -283,6 +343,19 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
         }),
         ..Default::default()
     };
+    #[cfg(windows)]
+    if session.key.is_empty() && p.mirror_enabled {
+        match install::credentials::load(&p.root) {
+            Ok(Some(key)) => {
+                session.key = key;
+                session.storage = CdkStorage::Saved;
+            }
+            Ok(None) => (),
+            Err(e) => eprintln!(
+                "提示 · 无法读取已保存的 CDK，原文件已保留。按 5 重新输入或使用 GitHub。{e}"
+            ),
+        }
+    }
     loop {
         let s = &session.settings;
         let backup = match rollback::info(&p.root) {
@@ -305,12 +378,19 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
             Some(_) => "手动指定",
         };
         let (status, until) = session.cdk_info();
+        let storage = match session.storage {
+            _ if session.key.is_empty() => "—",
+            CdkStorage::Temporary => "仅本次使用（环境变量）",
+            CdkStorage::Entered => "本次输入未保存（原记录不变）",
+            #[cfg(windows)]
+            CdkStorage::Saved => "已加密保存（当前用户）",
+        };
         println!(
             "\n  MaaAshArmsUpdater v{}  ·  灰烬战线小助手整包更新\n\
              \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
-             \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n\
+             \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
              \n  [1] 检查更新    [2] 指定版本    [3] 回滚版本\n\
-             \n  常用设置（自动保存，CDK 仅本次有效）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
+             \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
              \n  [9] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
              \n  更新前请退出 MaaAshArms。\n",
             env!("CARGO_PKG_VERSION"),
@@ -327,11 +407,7 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
             "3" => rollback_menu(&p),
             "5" => cdk(&p, &mut session, true),
             "c" => cdk(&p, &mut session, false),
-            "x" => {
-                session.key.clear();
-                session.cdk = CdkStatus::Unchecked;
-                Ok(())
-            }
+            "x" => clear_cdk(&p, &mut session),
             "9" => {
                 info(&p);
                 Ok(())

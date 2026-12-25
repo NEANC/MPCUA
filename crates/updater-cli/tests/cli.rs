@@ -112,7 +112,7 @@ fn bundled_menu() {
         "[1] 检查更新",
         "[2] 指定版本",
         "[3] 回滚版本",
-        "常用设置（自动保存，CDK 仅本次有效）",
+        "常用设置（自动保存）",
         "[4] GitHub 代理",
         "[5] 输入或更换 CDK",
         "[6] 更新来源      GitHub",
@@ -137,28 +137,35 @@ fn bundled_menu() {
     );
 }
 
-/// 菜单设置跨进程生效，密钥不落盘，重置和无效配置都能回到默认值。
+/// 启动独立菜单进程，只使用测试指定的环境变量，绝不继承真实 CDK。
+fn run_menu(dir: &tempfile::TempDir, keys: &[u8], key: &str) -> (String, String) {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
+        .arg("-p")
+        .arg(dir.path())
+        .env("MAAASHARMS_MIRRORCHYAN_CDK", key)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(keys).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stdout.contains("private") && !stderr.contains("private"));
+    (stdout, stderr)
+}
+
+/// 菜单设置跨进程生效，环境密钥不落盘，重置和无效配置都能回到默认值。
 #[test]
 fn persistent_settings() {
-    use std::{io::Write, process::Stdio};
     let dir = fixture(true);
     let settings = dir.path().join(".maa-updater/settings.json");
     let run = |keys: &[u8]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
-            .arg("-p")
-            .arg(dir.path())
-            .env("MAAASHARMS_MIRRORCHYAN_CDK", "private")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(keys).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-        assert!(!text.contains("private"));
-        text
+        let (text, error) = run_menu(&dir, keys, "private");
+        text + &error
     };
     run(b"4\n0\n6\n0\n7\n0\n8\n0\n8\n33\n0\n");
     assert!(!dir.path().join(".maa-updater").exists());
@@ -169,6 +176,7 @@ fn persistent_settings() {
         serde_json::json!({"proxy":"http://127.0.0.1:10809","source":"github","channel":"stable","threads":12})
     );
     assert!(!dir.path().join(".maa-updater/backup").exists());
+    assert!(!dir.path().join(".maa-updater/credentials.dat").exists());
     let text = run(b"R\n0\n");
     for word in [
         "手动指定",
@@ -223,26 +231,58 @@ fn missing_client() {
 /// 环境变量只提供会话凭据，查看和清除 CDK 不应触发查询或显示明文。
 #[test]
 fn cdk_menu() {
-    use std::{io::Write, process::Stdio};
     let dir = fixture(true);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
-        .arg("-p")
-        .arg(dir.path())
-        .env("MAAASHARMS_MIRRORCHYAN_CDK", "private")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(b"x\nc\n0\n").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    assert!(out.stderr.is_empty());
-    let text = String::from_utf8(out.stdout).unwrap();
+    let (text, error) = run_menu(&dir, b"x\nc\n0\n", "private");
+    assert!(error.is_empty());
+    assert!(!dir.path().join(".maa-updater").exists());
     assert!(text.contains("CDK 状态    已设置（未验证）"));
     assert!(text.contains("CDK 状态    未设置"));
     assert!(text.contains("请先提供本次使用的 CDK"));
     assert!(!text.contains("正在查询") && !text.contains("private"));
+}
+
+/// 凭据损坏不能禁用菜单或泄漏内容，只有明确清除才删除文件。
+#[test]
+#[cfg(windows)]
+fn damaged_credentials() {
+    let dir = fixture(true);
+    let state = dir.path().join(".maa-updater");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("v3.lock"), "").unwrap();
+    let file = state.join("credentials.dat");
+    fs::write(&file, b"private-corrupt").unwrap();
+    let (text, error) = run_menu(&dir, b"6\n2\n0\n", "");
+    assert!(error.contains("无法读取已保存的 CDK"));
+    assert!(text.contains("CDK 状态    未设置") && text.contains("更新来源      GitHub"));
+    assert_eq!(fs::read(&file).unwrap(), b"private-corrupt");
+    let (text, error) = run_menu(&dir, b"x\n0\n", "private");
+    assert!(error.is_empty() && text.contains("CDK 状态    已设置（未验证）"));
+    assert!(!file.exists());
+    assert!(state.join("settings.json").exists());
+}
+
+/// 重启只在本机读取，环境变量可临时覆盖，重置设置保留密文，X 清除两处。
+#[test]
+#[cfg(windows)]
+fn remembered_cdk() {
+    use updater_core::{Project, install::credentials};
+    let dir = fixture(true);
+    let p = Project::load(dir.path()).unwrap();
+    let file = dir.path().join(".maa-updater/credentials.dat");
+    credentials::save(&p, "private-remembered").unwrap();
+    let original = fs::read(&file).unwrap();
+    let (text, error) = run_menu(&dir, b"R\n0\n", "");
+    assert!(error.is_empty() && !text.contains("正在查询"));
+    assert!(text.contains("CDK 状态    已从本机加载") && text.contains("CDK 有效期  按 C 查询"));
+    assert_eq!(text.matches("已加密保存（当前用户）").count(), 2);
+    let (text, error) = run_menu(&dir, b"0\n", "private-environment");
+    assert!(error.is_empty() && text.contains("仅本次使用"));
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let (text, error) = run_menu(&dir, b"X\nC\n0\n", "");
+    assert!(error.is_empty() && text.contains("请先提供本次使用的 CDK"));
+    assert!(!file.exists());
+    let (text, _) = run_menu(&dir, b"0\n", "");
+    assert!(text.contains("CDK 状态    未设置"));
 }
 
 /// 未配置镜像时明确返回来源错误，额度查询必须先得到授权。
