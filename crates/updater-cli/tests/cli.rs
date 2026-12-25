@@ -209,7 +209,7 @@ fn persistent_settings() {
     }
 }
 
-/// 单独启动给出同目录放置说明，重定向和子命令保持非交互退出。
+/// 单独启动显示构建版本和放置说明，重定向和子命令保持非交互退出。
 #[test]
 fn standalone_startup_error() {
     let folder = tempfile::tempdir().unwrap();
@@ -226,10 +226,17 @@ fn standalone_startup_error() {
     assert_eq!(
         message.lines().collect::<Vec<_>>(),
         [
+            "",
+            concat!(
+                "  MaaAshArmsUpdater ",
+                env!("UPDATER_VERSION"),
+                "  ·  启动失败"
+            ),
+            "",
             "错误：未找到 interface.json",
             "",
             "解决方案：",
-            "请使用 --project 命令指定项目目录",
+            "请使用 --project 命令指定项目目录。",
             "",
             "或将更新器放入 MaaAshArms 安装目录。",
             "确认以下三个文件在同一文件夹内，然后重新双击更新器。",

@@ -180,11 +180,11 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
 
 /// 双击启动失败时等一次按键，脚本和重定向输入不等待。
 fn startup_error(error: &Error) {
-    eprintln!("错误：{error}");
+    eprintln!("\n  MaaAshArmsUpdater {VERSION}  ·  启动失败\n\n错误：{error}");
     if error.code == 3 {
         eprintln!(
             "\n解决方案：\n\
-             请使用 --project 命令指定项目目录\n\n\
+             请使用 --project 命令指定项目目录。\n\n\
              或将更新器放入 MaaAshArms 安装目录。\n\
              确认以下三个文件在同一文件夹内，然后重新双击更新器。\n\n\
              MaaAshArms.exe\n\
