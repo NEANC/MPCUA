@@ -136,7 +136,7 @@ impl Session {
                 eprintln!("警告 · 正在降级，当前配置可能不兼容旧版本。")
             }
             println!(
-                "  安装目录    {}\n  更新来源    {}\n  发行包      {}",
+                "  安装目录    {}\n  更新来源    {}\n  发行包      {}\n  请先退出 MaaAshArms。整包将替换 MXU、resource 和 agent，保留配置与日志。",
                 directory(p),
                 source(r.source),
                 chosen.name

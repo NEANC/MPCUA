@@ -27,7 +27,7 @@ pub fn preview(p: &Project, r: &Release) {
         )
     }
     if r.source == Source::Github && r.assets.is_empty() {
-        println!("  未找到 Windows x64 CLI 完整包")
+        println!("  未找到 MaaAshArms Windows x64 完整包")
     }
     if !r.notes.is_empty() {
         println!(

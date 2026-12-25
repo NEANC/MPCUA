@@ -314,15 +314,14 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
             source(s.source)
         };
         println!(
-            "\n╭──────────────────────────────────────────────────╮\n│                 MaaUpdater v{}                │\n│          MaaFramework Project Updater            │\n╰──────────────────────────────────────────────────╯\n\n  项目名称    {}\n  当前版本    {}\n  客户端      {}\n  运行平台    Windows x86_64\n  项目目录    {}\n\n  更新频道    {}\n  更新来源    {provider}\n  MirrorChyan {}\n  本地备份    {backup}\n\n  [1] 检查更新\n  [2] 指定版本\n  [3] 回滚版本\n  [4] 更新设置\n  [5] MirrorChyan 管理\n  [6] 项目信息\n\n  [0] 退出\n",
+            "\n  MaaAshArmsUpdater v{}  ·  灰烬战线小助手整包更新\n\
+             \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n\
+             \n  更新频道    {}\n  更新来源    {provider}\n  MirrorChyan {}\n  本地备份    {backup}\n\
+             \n  [1] 检查更新\n  [2] 指定版本\n  [3] 回滚版本\n  [4] 更新设置\n  [5] MirrorChyan 管理\n  [6] 项目信息\n\n  [0] 退出\n\
+             \n  更新前请退出 MaaAshArms。可在 [5] 输入本次使用的 CDK。\n",
             env!("CARGO_PKG_VERSION"),
             p.label,
             p.current_version,
-            if p.entry.is_some() {
-                "MaaPiCli"
-            } else {
-                "未知或冲突"
-            },
             directory(&p),
             channel(s.channel),
             p.mirror_status()
@@ -347,6 +346,6 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
             eprintln!("提示 · {e}")
         }
         install::recover(&p.root)?;
-        p = Project::load(&p.root)?;
+        p = crate::load_project(&p.root)?;
     }
 }

@@ -16,18 +16,23 @@ use updater_core::{
 
 /// 提取一次环境凭据。只在 main 起始处、创建线程和子进程之前调用。
 fn take_key() -> String {
-    let mut key = String::new();
-    for name in [
-        "MAA_UPDATER_MIRRORCHYAN_CDK",
-        "M9A_UPDATE_ASSISTANT_MIRRORCHYAN_CDK",
-    ] {
-        if key.is_empty() {
-            key = env::var(name).unwrap_or_default().trim().to_owned()
-        }
-        // SAFETY: Windows 允许修改进程环境，此处也尚未启动任何工作线程。
-        unsafe { env::remove_var(name) }
-    }
+    const NAME: &str = "MAAASHARMS_MIRRORCHYAN_CDK";
+    let key = env::var(NAME).unwrap_or_default().trim().to_owned();
+    // SAFETY: Windows 允许修改进程环境，此处尚未启动工作线程。
+    unsafe { env::remove_var(NAME) }
     key
+}
+
+/// 仅允许定制版操作目标客户端，避免误用其他项目声明的镜像。
+fn load_project(root: &std::path::Path) -> Result<Project> {
+    let p = Project::load(root)?;
+    if p.entry != Some(updater_core::project::ASH_ARMS_ENTRY) {
+        return Err(Error::new(
+            3,
+            "请将更新器放在 Windows x64 版 MaaAshArms.exe 旁",
+        ));
+    }
+    Ok(p)
 }
 
 /// 依据程序位置解析项目，路径参数优先。
@@ -47,7 +52,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
     if install::recover(&root)? && !machine {
         eprintln!("已处理上次中断的安装事务");
     }
-    let p = Project::load(&root)?;
+    let p = load_project(&root)?;
     match args.command {
         None => menu::run(p, key)?,
         Some(Command::Info) => {
@@ -142,7 +147,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
             if key.is_empty() && !machine && !yes {
                 key = menu::read_key()?
             }
-            let until = provider.check_cdk(&p, Channel::Stable, &key)?;
+            let until = provider.check_cdk(&p, Channel::default(), &key)?;
             let detail = expiry(until);
             if until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp()) {
                 return Err(Error::new(11, detail));

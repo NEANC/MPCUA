@@ -7,9 +7,9 @@ use updater_core::{
 
 #[derive(Parser)]
 #[command(
-    name = "MaaUpdater",
+    name = "MaaAshArmsUpdater",
     version,
-    about = "MaaFramework 项目更新器 · 无参数进入常驻菜单"
+    about = "灰烬战线小助手 Windows x64 整包更新器 · 请先退出 MaaAshArms"
 )]
 pub struct Args {
     /// 项目根目录，默认使用更新器所在目录
@@ -54,7 +54,7 @@ pub struct Query {
     #[command(flatten)]
     net: Network,
     /// 更新频道
-    #[arg(long,default_value="stable",value_parser=["stable","beta","alpha"])]
+    #[arg(long,default_value=Channel::default().name(),value_parser=["stable","beta","alpha"])]
     channel: String,
     /// 更新来源
     #[arg(long,default_value="auto",value_parser=["auto","github","mirrorchyan"])]
@@ -132,4 +132,21 @@ pub enum Cdk {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+}
+
+/// 无参数菜单与一次性命令均应找到内测版，显式正式频道仍有效。
+#[test]
+fn query_channels() {
+    for command in ["check", "update"] {
+        for (args, channel) in [
+            (vec![], Channel::Beta),
+            (vec!["--channel", "stable"], Channel::Stable),
+        ] {
+            let a = Args::try_parse_from(["updater", command].into_iter().chain(args)).unwrap();
+            let Some(Command::Check(q) | Command::Update { query: q, .. }) = a.command else {
+                panic!("expected check or update");
+            };
+            assert_eq!(q.settings().unwrap().channel, channel);
+        }
+    }
 }

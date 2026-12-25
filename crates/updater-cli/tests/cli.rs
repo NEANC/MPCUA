@@ -1,15 +1,33 @@
 use serde_json::Value;
+use std::{fs, process::Command};
+
+/// 建立隔离的中文安装目录，使用最小 PE 文件头，不启动任何客户端。
+fn fixture(mirror: bool) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("灰烬 战线")
+        .tempdir()
+        .unwrap();
+    let mut pi = serde_json::json!({
+        "interface_version": 2, "name":"MaaAshArms", "version":"v1.0.0-beta.111",
+        "github":"https://github.com/melancholyFishAndWater/MaaAshArms"
+    });
+    if mirror {
+        pi["mirrorchyan_rid"] = "MaaAshArms".into();
+        pi["mirrorchyan_multiplatform"] = true.into();
+    }
+    fs::write(dir.path().join("interface.json"), pi.to_string()).unwrap();
+    let mut exe = [0; 70];
+    exe[..2].copy_from_slice(b"MZ");
+    exe[60] = 64;
+    exe[64..].copy_from_slice(b"PE\0\0\x64\x86");
+    fs::write(dir.path().join("MaaAshArms.exe"), exe).unwrap();
+    dir
+}
 
 /// 机器模式在发出请求或写入前检查授权，拒绝不适用的参数。
 #[test]
 fn unattended() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("interface.json"),
-        r#"{"interface_version":2,"version":"1.0","name":"Demo"}"#,
-    )
-    .unwrap();
-    fs::write(dir.path().join("MaaPiCli.exe"), b"local").unwrap();
+    let dir = fixture(true);
     for (args, code) in [
         (vec!["update"], 2),
         (vec!["rollback"], 2),
@@ -34,16 +52,19 @@ fn unattended() {
             vec!["update", "-y", "--proxy", "http://user:private@localhost"],
             2,
         ),
-        (vec!["update", "--source", "github", "-y", "-t", "1"], 4),
+        (
+            vec!["update", "--source", "mirrorchyan", "-y", "-t", "2"],
+            2,
+        ),
         (vec!["check", "--yes"], 2),
         (vec!["rollback", "--proxy", "http://localhost"], 2),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
+        let output = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
             .arg("--project")
             .arg(dir.path())
             .args(&args)
             .arg("--json")
-            .env("MAA_UPDATER_MIRRORCHYAN_CDK", "private")
+            .env("MAAASHARMS_MIRRORCHYAN_CDK", "private")
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(code), "{args:?}");
@@ -59,14 +80,9 @@ fn unattended() {
 #[test]
 fn bundled_menu() {
     use std::{io::Write, process::Stdio};
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("interface.json"),
-        r#"{"interface_version":2,"version":"1.1","name":"Sample"}"#,
-    )
-    .unwrap();
-    let exe = dir.path().join("MaaUpdater.exe");
-    fs::copy(env!("CARGO_BIN_EXE_MaaUpdater"), &exe).unwrap();
+    let dir = fixture(true);
+    let exe = dir.path().join("MaaAshArmsUpdater.exe");
+    fs::copy(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"), &exe).unwrap();
     let mut child = Command::new(&exe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -76,13 +92,14 @@ fn bundled_menu() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"4\n1\n2\n3\n8\n0\n6\n0\n")
+        .write_all(b"4\n3\n8\n0\n6\n0\n")
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
     for word in [
-        "Sample",
+        "MaaAshArms",
+        "MXU",
         "Beta",
         "[1] 检查更新",
         "[2] 指定版本",
@@ -93,23 +110,18 @@ fn bundled_menu() {
     ] {
         assert!(text.contains(word), "缺少 {word}")
     }
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
-        "MaaUpdater 1.0.0"
+        "MaaAshArmsUpdater 1.0.0"
     );
 }
 
 /// 未配置镜像时明确返回来源错误，额度查询必须先得到授权。
 #[test]
 fn readonly_commands() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("interface.json"),
-        r#"{"interface_version":2,"name":"demo","version":"v1.2","github":"org/repo"}"#,
-    )
-    .unwrap();
+    let dir = fixture(false);
     for (args, code) in [
         (vec!["check", "--source", "mirrorchyan"], 4),
         (vec!["cdk", "check"], 2),
@@ -118,7 +130,7 @@ fn readonly_commands() {
             2,
         ),
     ] {
-        let run = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
+        let run = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
             .arg("-p")
             .arg(dir.path())
             .arg("--json")
@@ -131,32 +143,25 @@ fn readonly_commands() {
         assert!(!value.to_string().contains("private"));
     }
 }
-use std::{fs, process::Command};
-
-/// 使用独立的中文目录验证 PI、M9A 仓库修正和只读行为。
+/// 本地信息可识别官方镜像，定制版拒绝其他可用的 PiCLI 项目。
 #[test]
 fn info_is_local() {
-    let dir = tempfile::Builder::new()
-        .prefix("项目 有空格")
-        .tempdir()
-        .unwrap();
+    let dir = fixture(true);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"));
+    cmd.arg("-p").arg(dir.path()).args(["info", "--json"]);
+    let run = cmd.output().unwrap();
+    let info: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(info["repo"], "melancholyFishAndWater/MaaAshArms");
+    assert_eq!(info["entry"], "MaaAshArms.exe");
+    assert_eq!(info["mirror_enabled"], true);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     fs::write(dir.path().join("interface.json"),r#"{
         // 项目元数据
         "interface_version":2,"name":"m9a","version":"v1.2","github":"https://github.com/MAA1999/M9A",
         "mirrorchyan_rid":"M9A","mirrorchyan_multiplatform":true,
     }"#).unwrap();
     fs::write(dir.path().join("M9A.exe"), b"local").unwrap();
-    let run = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
-        .arg("--project")
-        .arg(dir.path())
-        .args(["info", "--json"])
-        .output()
-        .unwrap();
-    let info: Value = serde_json::from_slice(&run.stdout).unwrap();
-    assert_eq!(info["repo"], "MAA1999/m9a-cli");
-    assert_eq!(info["entry"], "M9A.exe");
-    assert_eq!(info["mirror_enabled"], false);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert_eq!(cmd.output().unwrap().status.code(), Some(3));
 }
 
 /// 再次操作时回到菜单，重定向输入结束也能退出。
@@ -164,13 +169,8 @@ fn info_is_local() {
 fn resident_menu() {
     use std::io::Write;
     use std::process::Stdio;
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("interface.json"),
-        r#"{"name":"demo","interface_version":2,"version":"1.0.0","github":"owner/repo"}"#,
-    )
-    .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
+    let dir = fixture(true);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
         .arg("-p")
         .arg(dir.path())
         .stdin(Stdio::piped())
@@ -187,5 +187,5 @@ fn resident_menu() {
             .count(),
         2
     );
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }

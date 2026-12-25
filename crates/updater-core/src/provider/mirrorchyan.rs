@@ -48,7 +48,7 @@ impl Provider {
             .client
             .get(format!("{}/api/resources/{rid}/latest", self.mirror))
             .query(&[
-                ("user_agent", "MaaUpdater"),
+                ("user_agent", "MaaAshArmsUpdater"),
                 ("channel", channel.name()),
                 ("cdk", key),
             ]);
