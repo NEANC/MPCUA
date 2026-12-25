@@ -1,5 +1,54 @@
 use super::*;
 
+/// 检测时 CDK 为空。无密钥时只选原标签的 Windows x64 整包。
+#[test]
+fn ash_arms_sources() {
+    let mut project = demo();
+    project.repo = "melancholyFishAndWater/MaaAshArms".into();
+    project.rid = Some("MaaAshArms".into());
+    project.entry = Some("MaaAshArms.exe");
+    let tag = "v1.0.0-beta.112";
+    let name = "MaaAshArms-win-x86_64-v1.0.0-beta.112.zip";
+    let assets = [
+        name, "MaaAshArms-win-aarch64-v1.0.0-beta.112.zip",
+        "MaaAshArms-win-x86_64-v1.0.0-beta.111.zip", "Other-win-x86_64-v1.0.0-beta.112.zip",
+        "MaaAshArms-win-x86_64-v1.0.0-beta.112-PiCLI.zip",
+    ].map(|n| json!({"name":n,"browser_download_url":format!("https://github.com/{n}"),"digest":format!("sha256:{}","b".repeat(64))}));
+    let (api, sent) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":tag}})),
+        (
+            200,
+            "",
+            json!({"tag_name":tag,"prerelease":true,"assets":assets}),
+        ),
+    ]);
+    let mut warnings = vec![];
+    let channel = Settings::default().channel;
+    let r = api
+        .check(&project, Source::Auto, channel, &mut warnings)
+        .unwrap();
+    assert_eq!(r.source, Source::Mirrorchyan);
+    let r = api
+        .resolve(&project, r, Source::Auto, channel, "", &mut warnings)
+        .unwrap();
+    assert_eq!(r.select(None).unwrap().name, name);
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for part in [
+        "/api/resources/MaaAshArms/latest?",
+        "cdk=&",
+        "os=windows",
+        "arch=amd64",
+        "channel=beta",
+    ] {
+        assert!(requests[0].contains(part), "{part}");
+    }
+    assert!(
+        requests[1]
+            .contains("/repos/melancholyFishAndWater/MaaAshArms/releases/tags/v1.0.0-beta.112 ")
+    );
+}
+
 /// 大量 Alpha 记录挤满第一页时，Beta 检测仍应找到后续页的可用版本。
 #[test]
 fn release_after_first_page() {

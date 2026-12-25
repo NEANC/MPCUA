@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const ASH_ARMS_REPO: &str = "melancholyFishAndWater/MaaAshArms";
+pub const ASH_ARMS_ENTRY: &str = "MaaAshArms.exe";
+
 #[derive(Deserialize)]
 struct Pi {
     interface_version: u32,
@@ -105,6 +108,33 @@ impl Project {
             fs::symlink_metadata(dir.join(name))
                 .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() > 0)
         };
+        if pi.name.eq_ignore_ascii_case("MaaAshArms") {
+            if !declared_repo.eq_ignore_ascii_case(ASH_ARMS_REPO)
+                || !exists(ASH_ARMS_ENTRY)
+                || !crate::package::x64(&dir.join(ASH_ARMS_ENTRY)).unwrap_or(false)
+            {
+                return Err(Error::new(
+                    3,
+                    "请选择官方 Windows x64 版 MaaAshArms.exe 所在目录",
+                ));
+            }
+            let mirror_enabled = pi.mirrorchyan_rid.as_deref() == Some("MaaAshArms")
+                && pi.mirrorchyan_multiplatform == Some(true);
+            return Ok(Self {
+                root: dir,
+                interface_version: pi.interface_version,
+                label: pi.name.clone(),
+                project: pi.name,
+                current_version: clean(pi.version.trim()),
+                declared_repo,
+                repo: ASH_ARMS_REPO.into(),
+                entry: Some(ASH_ARMS_ENTRY),
+                adapted: true,
+                rid: pi.mirrorchyan_rid,
+                multiplatform: pi.mirrorchyan_multiplatform,
+                mirror_enabled,
+            });
+        }
         let m9a = pi.name.eq_ignore_ascii_case("m9a");
         let adapted =
             m9a && matches!(
@@ -180,6 +210,8 @@ impl Project {
     pub fn mirror_status(&self) -> &'static str {
         if self.mirror_enabled {
             "可用"
+        } else if self.entry == Some(ASH_ARMS_ENTRY) {
+            "项目未声明 MaaAshArms 多平台镜像，使用 GitHub"
         } else if self.adapted
             || self
                 .rid

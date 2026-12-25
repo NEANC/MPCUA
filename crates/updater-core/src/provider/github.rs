@@ -140,7 +140,12 @@ fn release(value: &Value, repo: &str) -> Result<Release> {
     for a in value["assets"].as_array().into_iter().flatten() {
         let name = a["name"].as_str().unwrap_or_default();
         let url = a["browser_download_url"].as_str().unwrap_or_default();
-        if !candidate(name) || !valid_url(url) {
+        let matches = if repo == crate::project::ASH_ARMS_REPO {
+            name == format!("MaaAshArms-win-x86_64-{tag}.zip")
+        } else {
+            candidate(name)
+        };
+        if !matches || !valid_url(url) {
             continue;
         }
         let hash = match a["digest"].as_str() {

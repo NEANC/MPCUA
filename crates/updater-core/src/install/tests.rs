@@ -47,6 +47,58 @@ use super::*;
 use crate::package::tests::pe;
 use crate::rollback;
 
+/// 首次整包安装也清除旧任务，回滚能找回旧文件且不影响日志和配置。
+#[test]
+fn ash_arms_first_install() {
+    let d = fixture();
+    let root = d.path();
+    let pi = |v: u8| {
+        format!(
+            r#"{{"name":"MaaAshArms","interface_version":2,"version":"v{v}","github":"melancholyFishAndWater/MaaAshArms"}}"#
+        )
+    };
+    fs::write(root.join("interface.json"), pi(1)).unwrap();
+    fs::write(root.join("MaaAshArms.exe"), pe(0x8664)).unwrap();
+    let old = ["resource/pipeline/old.json", "agent/old.py"];
+    for name in old.into_iter().chain(["debug/agent/run.log", "user.txt"]) {
+        let file = root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "before").unwrap();
+    }
+    let p = Project::load(root).unwrap();
+    let store = Store::open(root).unwrap();
+    let dest = store.stage().join("new");
+    fs::create_dir_all(dest.join("resource")).unwrap();
+    fs::write(dest.join("interface.json"), pi(2)).unwrap();
+    fs::write(dest.join("resource/new.json"), "{}").unwrap();
+    store
+        .install_tree(
+            &p,
+            "v2",
+            vec!["interface.json".into(), "resource/new.json".into()],
+            &|_| {},
+        )
+        .unwrap();
+    drop(store);
+    for name in old {
+        assert!(!root.join(name).exists(), "{name}");
+    }
+    assert_eq!(
+        fs::read(root.join("debug/agent/run.log")).unwrap(),
+        b"before"
+    );
+    assert_eq!(
+        fs::read(root.join("config/maa_pi_config.json")).unwrap(),
+        b"old"
+    );
+    rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+    for name in old {
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"before");
+    }
+    assert!(!root.join("resource/new.json").exists());
+    assert_eq!(fs::read(root.join("user.txt")).unwrap(), b"before");
+}
+
 /// 建立独立的可识别项目。
 fn fixture() -> tempfile::TempDir {
     let d = tempfile::Builder::new()

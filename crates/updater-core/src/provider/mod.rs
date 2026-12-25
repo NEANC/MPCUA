@@ -13,8 +13,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
-    #[default]
     Stable,
+    #[default]
     Beta,
     Alpha,
 }
@@ -51,7 +51,7 @@ impl Default for Settings {
     /// 每次运行使用相同初始设置。
     fn default() -> Self {
         Self {
-            channel: Channel::Stable,
+            channel: Channel::default(),
             source: Source::Auto,
             threads: 4,
             proxy: None,
@@ -121,7 +121,7 @@ impl Release {
             }
             None => match &self.assets[..] {
                 [a] => Ok(a),
-                [] => Err(Error::new(5, "没有匹配的 Windows x64 CLI 完整 ZIP 包")),
+                [] => Err(Error::new(5, "没有匹配的 Windows x64 完整 ZIP 包")),
                 _ => Err(Error::new(
                     5,
                     "存在多个候选发行包，请使用 --asset 指定完整文件名",

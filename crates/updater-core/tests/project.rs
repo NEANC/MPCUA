@@ -46,3 +46,18 @@ fn version_order() {
     assert_eq!(parse("1").unwrap(), parse("v1.0.0").unwrap());
     assert!(parse("../1.0").is_err());
 }
+
+/// 点号 beta.112 是较早发布的独立整包，不能阻塞同编号修正版。
+#[test]
+fn ash_arms_beta_order() {
+    use updater_core::version::newer;
+    let old = "v1.0.0.beta.112";
+    let fixed = "v1.0.0-beta.112";
+    assert!(newer(old, "v1.0.0-beta.99").unwrap());
+    assert!(newer(fixed, old).unwrap());
+    assert!(!newer(old, fixed).unwrap());
+    assert!(!newer(old, old).unwrap());
+    assert!(newer("v1.0.0-beta.113", fixed).unwrap());
+    assert!(newer("v1.0.0", fixed).unwrap());
+    assert_ne!(parse(old).unwrap(), parse(fixed).unwrap());
+}

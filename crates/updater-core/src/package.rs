@@ -60,7 +60,7 @@ pub(crate) fn space(dir: &Path, needed: u64) -> Result<()> {
 }
 
 /// 读取 PE 的机器类型，不加载代码。
-fn x64(path: &Path) -> io::Result<bool> {
+pub(crate) fn x64(path: &Path) -> io::Result<bool> {
     let mut f = File::open(path)?;
     let mut header = [0; 64];
     f.read_exact(&mut header)?;
@@ -112,6 +112,17 @@ pub(crate) fn check_tree(dest: &Path, p: &Project, tag: &str) -> Result<()> {
             return Err(invalid());
         }
     }
+    if entry == crate::project::ASH_ARMS_ENTRY
+        && (!dest.join("resource").is_dir()
+            || !dest.join("agent/main.py").is_file()
+            || !x64(&dest.join("maafw/MaaFramework.dll")).unwrap_or(false)
+            || !x64(&dest.join("python/python.exe")).unwrap_or(false))
+    {
+        return Err(Error::new(
+            7,
+            "MaaAshArms 整包缺少任务资源、脚本或 x64 运行环境",
+        ));
+    }
     Ok(())
 }
 
@@ -146,7 +157,12 @@ pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<St
         }
         let size = f.size();
         let mut input = (&mut f).take(size.saturating_add(1));
-        let count = if config(&name) {
+        let root = name.split('/').next().unwrap_or_default();
+        let count = if config(&name)
+            || root.eq_ignore_ascii_case("debug")
+            || root.eq_ignore_ascii_case("logs")
+            || root.eq_ignore_ascii_case("MaaAshArmsUpdater.exe")
+        {
             io::copy(&mut input, &mut io::sink())
         } else {
             let out = dest.join(&name);

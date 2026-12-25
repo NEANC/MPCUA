@@ -110,8 +110,8 @@ fn discard(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 仅枚举 config 下的常规文件，保留相对路径。
-fn configs(root: &Path, folder: &str, names: &mut Vec<String>) -> Result<()> {
+/// 枚举受管理目录的常规文件，保留相对路径且不跟随链接。
+fn collect_files(root: &Path, folder: &str, names: &mut Vec<String>) -> Result<()> {
     let dir = guarded(root, folder)?;
     if !dir.exists() {
         return Ok(());
@@ -121,11 +121,11 @@ fn configs(root: &Path, folder: &str, names: &mut Vec<String>) -> Result<()> {
         let part = item
             .file_name()
             .into_string()
-            .map_err(|_| Error::new(8, "配置文件名无法读取"))?;
+            .map_err(|_| Error::new(8, "文件名无法读取"))?;
         let name = format!("{folder}/{part}");
         regular(&item.path())?;
         if item.path().is_dir() {
-            configs(root, &name, names)?
+            collect_files(root, &name, names)?
         } else {
             names.push(name)
         }
@@ -209,7 +209,7 @@ impl Store {
     /// 在写目标目录前完成文件占用、容量、原始文件及配置快照。
     fn capture(&self, p: &Project, target: &Snapshot) -> Result<()> {
         let mut names = target.files.keys().cloned().collect::<Vec<_>>();
-        configs(&self.root, "config", &mut names)?;
+        collect_files(&self.root, "config", &mut names)?;
         names.sort();
         names.dedup();
         let mut bytes = 0u64;
@@ -351,6 +351,18 @@ impl Store {
             manifest.insert(name.clone(), hash.clone());
             changes.insert(name, Some(hash));
         }
+        // 上游要求整套替换任务和脚本，首次安装也将被移除的旧文件纳入可回滚快照。
+        if p.entry == Some(crate::project::ASH_ARMS_ENTRY) {
+            let mut previous = vec![];
+            for folder in ["agent", "resource"] {
+                collect_files(&self.root, folder, &mut previous)?;
+            }
+            for name in previous {
+                if !new_names.contains(&name.to_lowercase()) {
+                    changes.insert(name, None);
+                }
+            }
+        }
         for (name, hash) in self.manifest()? {
             if !new_names.contains(&name.to_lowercase())
                 && !package::config(&name)
@@ -447,7 +459,7 @@ impl Store {
     ) -> Result<()> {
         if restore_config {
             let mut now = vec![];
-            configs(&self.root, "config", &mut now)?;
+            collect_files(&self.root, "config", &mut now)?;
             let old: std::collections::HashSet<_> =
                 target.files.keys().map(|s| s.to_lowercase()).collect();
             for name in now {
