@@ -2,11 +2,15 @@ use crate::{
     actions::{self, CdkStatus, CdkStorage, Mode, Session},
     output::*,
 };
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
+};
 use updater_core::{
     Error, Project, Result, install,
     provider::{Channel, Provider, Release, Settings, Source, validate_proxy},
-    rollback,
+    rollback, version,
 };
 use zeroize::Zeroizing;
 
@@ -298,28 +302,110 @@ fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
     }
 }
 
-/// 普通检查禁止自动降级，指定版本总是使用已选的 GitHub 记录。
-fn update(p: &Project, session: &mut Session, specific: bool) -> Result<()> {
-    let s = &session.settings;
-    let provider = Provider::new(s)?;
-    let r = if specific {
+enum Latest {
+    Pending(mpsc::Receiver<(Result<Release>, Vec<Error>)>),
+    Ready(Release),
+    Failed(Error),
+}
+
+impl Latest {
+    /// 查询线程只接收项目和公开设置，慢网络下仍可进入菜单设置代理或离线回滚。
+    fn check(p: &Project, settings: &Settings) -> Self {
+        println!("正在检查更新...");
+        let (tx, rx) = mpsc::channel();
+        let (p, s) = (p.clone(), settings.clone());
+        std::thread::spawn(move || {
+            let mut warnings = vec![];
+            let release =
+                Provider::new(&s).and_then(|api| api.check(&p, s.source, s.channel, &mut warnings));
+            let _ = tx.send((release, warnings));
+        });
+        let mut latest = Self::Pending(rx);
+        latest.poll(Duration::from_secs(3));
+        latest
+    }
+
+    /// 超时保留正在进行的请求，查看摘要时继续取同一份结果。
+    fn poll(&mut self, timeout: Duration) {
+        let Self::Pending(rx) = self else { return };
+        *self = match rx.recv_timeout(timeout) {
+            Ok((Ok(release), warnings)) => {
+                print_warnings(&warnings);
+                Self::Ready(release)
+            }
+            Ok((Err(error), _)) => Self::Failed(error),
+            Err(RecvTimeoutError::Timeout) => return,
+            Err(RecvTimeoutError::Disconnected) => Self::Failed(Error::new(4, "检查中断")),
+        };
+    }
+
+    /// 只有当前频道存在更高版本时才提示升级。
+    fn status(&self, current: &str) -> Result<String> {
+        Ok(match self {
+            Self::Pending(_) => "检查中，按 1 查看结果".into(),
+            Self::Failed(e) => format!("检查失败，按 1 重试（{e}）"),
+            Self::Ready(r) => {
+                let state = if version::newer(&r.tag, current)? {
+                    "有新版本"
+                } else if version::newer(current, &r.tag)? {
+                    "当前版本更高"
+                } else {
+                    "已是最新"
+                };
+                format!("{}（{state}）", r.tag)
+            }
+        })
+    }
+}
+
+/// 慢请求完成后可反复查看同一结果，切换频道遇到旧版本时不提示升级。
+#[test]
+fn latest_status() {
+    let (tx, rx) = mpsc::channel();
+    let mut latest = Latest::Pending(rx);
+    latest.poll(Duration::ZERO);
+    assert!(latest.status("v1").unwrap().contains("检查中"));
+    let release = Release {
+        tag: "v2".into(),
+        prerelease: false,
+        notes: "测试".into(),
+        source: Source::Github,
+        assets: vec![],
+        expires: None,
+    };
+    tx.send((Ok(release), vec![])).unwrap();
+    drop(tx);
+    latest.poll(Duration::ZERO);
+    assert_eq!(latest.status("v1").unwrap(), "v2（有新版本）");
+    latest.poll(Duration::ZERO);
+    assert_eq!(latest.status("v2").unwrap(), "v2（已是最新）");
+    assert_eq!(latest.status("v3").unwrap(), "v2（当前版本更高）");
+}
+
+/// 复用启动时的发布记录，只有用户指定版本时才允许降级。
+fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Result<()> {
+    let provider = Provider::new(&session.settings)?;
+    let (r, available) = if let Some(r) = latest {
+        println!("\n  更新摘要");
+        let available = actions::checked(p, &session.settings, r, &[], false)?;
+        (r.clone(), available)
+    } else {
         let Some(r) = choose_version(&provider, p)? else {
             return Ok(());
         };
         preview(p, &r);
-        r
+        (r, true)
+    };
+    let prompt = if available {
+        "[1] 下载并安装  [2] 查看完整更新日志  [0] 返回"
     } else {
-        println!("正在检查更新...");
-        let mut warnings = vec![];
-        let r = provider.check(p, s.source, s.channel, &mut warnings)?;
-        if !actions::checked(p, s, &r, &warnings, false)? {
-            return Ok(());
-        }
-        r
+        "[2] 查看完整更新日志  [0] 返回"
     };
     loop {
-        match ask("[1] 下载并安装  [2] 查看完整更新日志  [0] 返回")?.as_str() {
-            "1" => return session.install(p, &provider, r, Mode::default(), None, vec![]),
+        match ask(prompt)?.as_str() {
+            "1" if available => {
+                return session.install(p, &provider, r, Mode::default(), None, vec![]);
+            }
             "2" => println!(
                 "{}",
                 if r.notes.is_empty() {
@@ -334,7 +420,7 @@ fn update(p: &Project, session: &mut Session, specific: bool) -> Result<()> {
     }
 }
 
-/// 保留滚动记录。返回主菜单时先检查上次事务并重新读取本地 PI。
+/// 菜单启动时检查一次，项目或查询条件改变后重新检查。
 pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
     let mut session = Session {
         key,
@@ -357,8 +443,11 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             ),
         }
     }
+    let mut latest = Latest::check(&p, &session.settings);
     loop {
+        latest.poll(Duration::ZERO);
         let s = &session.settings;
+        let previous = (s.source, s.channel, s.proxy.clone());
         let backup = match rollback::info(&p.root) {
             Ok(Some(b)) => b.version,
             Ok(None) => "无".into(),
@@ -388,15 +477,16 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         };
         println!(
             "\n  MaaAshArmsUpdater {}  ·  灰烬战线小助手更新器\n\
-             \n  项目名称    {}\n  当前版本    {}\n  客户端      {} · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
-             \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
-             \n  [1] 检查更新    [2] 指定版本    [3] 回滚版本\n\
-             \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
+             \n  项目名称    {}\n  当前版本    {}\n  最新版本    {}\n  客户端      {} · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
+             \n  MirrorChyan 状态    {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
+             \n  [1] 更新摘要    [2] 指定版本    [3] 回滚版本\n\
+             \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] MirrorChyan CDK 管理\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
              \n  [9] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
              \n  更新前请退出 MaaAshArms。\n",
             crate::VERSION,
             p.label,
             p.current_version,
+            latest.status(&p.current_version)?,
             p.client_ui().unwrap_or("未知"),
             directory(&p),
             p.mirror_status(),
@@ -404,8 +494,18 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             s.threads,
         );
         let result = match ask("请选择操作")?.to_ascii_lowercase().as_str() {
-            "1" => update(&p, &mut session, false),
-            "2" => update(&p, &mut session, true),
+            "1" => {
+                if matches!(latest, Latest::Failed(_)) {
+                    latest = Latest::check(&p, &session.settings);
+                } else {
+                    latest.poll(Duration::from_secs(3));
+                }
+                match &latest {
+                    Latest::Ready(r) => update(&p, &mut session, Some(r)),
+                    _ => Ok(()),
+                }
+            }
+            "2" => update(&p, &mut session, None),
             "3" => rollback_menu(&p),
             "5" => cdk(&p, &mut session, true),
             "c" => cdk(&p, &mut session, false),
@@ -421,6 +521,11 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             eprintln!("提示 · {e}")
         }
         install::recover(&p.root, &p.project)?;
-        p = crate::load_project(&p.root)?;
+        let next = crate::load_project(&p.root)?;
+        let s = &session.settings;
+        if next != p || previous != (s.source, s.channel, s.proxy.clone()) {
+            latest = Latest::check(&next, s);
+        }
+        p = next;
     }
 }

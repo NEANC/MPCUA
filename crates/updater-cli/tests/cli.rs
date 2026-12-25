@@ -3,12 +3,22 @@ use std::{fs, process::Command};
 
 /// 建立隔离的中文安装目录，使用最小 PE 文件头，不启动任何客户端。
 fn fixture(mirror: bool) -> tempfile::TempDir {
+    fixture_version(mirror, "v1.0.0-beta.111")
+}
+
+/// 用开发版版本号让菜单在联网前返回版本错误，避免集成测试依赖公网。
+fn menu_fixture() -> tempfile::TempDir {
+    fixture_version(true, "dev")
+}
+
+/// 只改变本地版本，保留正常的项目和镜像识别条件。
+fn fixture_version(mirror: bool, version: &str) -> tempfile::TempDir {
     let dir = tempfile::Builder::new()
         .prefix("灰烬 战线")
         .tempdir()
         .unwrap();
     let mut pi = serde_json::json!({
-        "interface_version": 2, "name":"MaaAshArms", "version":"v1.0.0-beta.111",
+        "interface_version": 2, "name":"MaaAshArms", "version":version,
         "github":"https://github.com/melancholyFishAndWater/MaaAshArms"
     });
     if mirror {
@@ -88,10 +98,11 @@ fn unattended() {
 #[test]
 fn bundled_menu() {
     use std::{io::Write, process::Stdio};
-    let dir = fixture(true);
+    let dir = menu_fixture();
     let exe = dir.path().join("MaaAshArmsUpdater.exe");
     fs::copy(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"), &exe).unwrap();
     let mut child = Command::new(&exe)
+        .env_remove("MAAASHARMS_MIRRORCHYAN_CDK")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -110,12 +121,12 @@ fn bundled_menu() {
         "客户端      未知 · Windows x64",
         "客户端 UI    未知",
         "Beta",
-        "[1] 检查更新",
+        "[1] 更新摘要",
         "[2] 指定版本",
         "[3] 回滚版本",
         "常用设置（自动保存）",
         "[4] GitHub 代理",
-        "[5] 输入或更换 CDK",
+        "[5] MirrorChyan CDK 管理",
         "[6] 更新来源      GitHub",
         "[7] 更新频道      正式版",
         "[8] 下载线程      8",
@@ -168,10 +179,25 @@ fn run_menu(dir: &tempfile::TempDir, keys: &[u8], key: &str) -> (String, String)
     (stdout, stderr)
 }
 
+/// 启动即检查，查看信息和调整线程不重复请求，失败可重试，查询条件改变后刷新。
+#[test]
+fn menu_startup_check() {
+    let dir = menu_fixture();
+    let keys = b"9\n8\n6\n1\n6\n2\n6\n2\n7\n1\n4\n2\nr\n0\n";
+    let (text, error) = run_menu(&dir, keys, "private");
+    let first = text.split_once("请选择操作").unwrap().0;
+    assert!(first.contains("正在检查更新"));
+    assert!(first.contains("最新版本    检查失败") && first.contains("按 1 重试"));
+    assert!(first.contains("[1] 更新摘要") && !text.contains("[1] 检查更新"));
+    assert_eq!(text.matches("正在检查更新").count(), 6, "{text}");
+    assert!(!text.contains("正在查询 CDK") && !text.contains("下载并安装"));
+    assert!(error.is_empty(), "{error}");
+}
+
 /// 菜单设置跨进程生效，环境密钥不落盘，重置和无效配置都能回到默认值。
 #[test]
 fn persistent_settings() {
-    let dir = fixture(true);
+    let dir = menu_fixture();
     let settings = dir.path().join(".maa-updater/settings.json");
     let run = |keys: &[u8]| {
         let (text, error) = run_menu(&dir, keys, "private");
@@ -287,7 +313,7 @@ fn missing_client() {
 /// 环境变量只提供会话凭据，查看和清除 CDK 不应触发查询或显示明文。
 #[test]
 fn cdk_menu() {
-    let dir = fixture(true);
+    let dir = menu_fixture();
     let (text, error) = run_menu(&dir, b"x\nc\n0\n", "private");
     assert!(error.is_empty());
     assert!(!dir.path().join(".maa-updater").exists());
@@ -301,7 +327,7 @@ fn cdk_menu() {
 #[test]
 #[cfg(windows)]
 fn damaged_credentials() {
-    let dir = fixture(true);
+    let dir = menu_fixture();
     let state = dir.path().join(".maa-updater");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("v3.lock"), "").unwrap();
@@ -322,7 +348,7 @@ fn damaged_credentials() {
 #[cfg(windows)]
 fn remembered_cdk() {
     use updater_core::{Project, install::credentials};
-    let dir = fixture(true);
+    let dir = menu_fixture();
     let p = Project::load(dir.path()).unwrap();
     let file = dir.path().join(".maa-updater/credentials.dat");
     credentials::save(&p, "private-remembered").unwrap();
@@ -391,14 +417,14 @@ fn info_is_local() {
 /// 旧安装可能残留另一套 UI 的文件，不能代替当前入口的产品信息。
 #[test]
 fn client_ui_ignores_leftovers() {
-    let dir = fixture(true);
+    let dir = menu_fixture();
     for name in ["MFAAvalonia.dll", "MXU-NOTICE", "MFAAvalonia.exe"] {
         fs::write(dir.path().join(name), b"leftover").unwrap();
     }
     let (menu, _) = run_menu(&dir, b"9\n0\n", "");
     assert!(menu.contains("客户端      未知 · Windows x64"));
     assert!(menu.contains("客户端 UI    未知"));
-    assert!(menu.contains("MirrorChyan 可用"));
+    assert!(menu.contains("MirrorChyan 状态    可用"));
 }
 
 /// 入口缺少产品名时，仅采用能唯一指向一套 UI 的运行库与专用文件组合。
@@ -439,7 +465,7 @@ fn client_ui_from_layout() {
 fn resident_menu() {
     use std::io::Write;
     use std::process::Stdio;
-    let dir = fixture(true);
+    let dir = menu_fixture();
     let mut child = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
         .arg("-p")
         .arg(dir.path())

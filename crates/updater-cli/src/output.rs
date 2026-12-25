@@ -23,10 +23,31 @@ fn download_size_labels() {
     assert_eq!(download_size(Some(107_292_254)), "102.32 MiB");
 }
 
+/// 截取发布说明的预览内容，完整日志仍然保留。
+fn short_notes(notes: &str) -> String {
+    notes
+        .lines()
+        .map(str::trim)
+        .take_while(|line| *line != "---")
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 摘要应包含实际更新条目，空行和 Markdown 标题不占名额。
+#[test]
+fn summary_lines() {
+    let notes = "## v1\n\n### 新功能\n\n- 新增任务\n\n### 修复\n\n- 修复启动\n---\n[下载](link)";
+    assert_eq!(short_notes(notes), "- 新增任务\n- 修复启动");
+    assert_eq!(short_notes("仅有一段说明"), "仅有一段说明");
+    assert_eq!(short_notes("1\n2\n3\n4\n5\n6\n7").lines().count(), 6);
+}
+
 /// 显示目标版本、下载信息和短更新日志。
 pub fn preview(p: &Project, r: &Release) {
     println!(
-        "\n  当前版本    {}\n  目标版本    {}\n  更新来源    {}",
+        "\n  当前版本    {}\n  目标版本    {}\n  版本来源    {}",
         p.current_version,
         r.tag,
         source(r.source)
@@ -46,11 +67,9 @@ pub fn preview(p: &Project, r: &Release) {
     if r.source == Source::Github && r.assets.is_empty() {
         println!("  未找到 MaaAshArms Windows x64 完整包")
     }
-    if !r.notes.is_empty() {
-        println!(
-            "\n更新日志\n{}",
-            r.notes.lines().take(6).collect::<Vec<_>>().join("\n")
-        )
+    let summary = short_notes(&r.notes);
+    if !summary.is_empty() {
+        println!("\n更新日志\n{summary}")
     }
 }
 
