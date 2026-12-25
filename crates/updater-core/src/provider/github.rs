@@ -181,11 +181,16 @@ impl Provider {
         let url = format!("{}/repos/{}/releases{suffix}", self.github, p.repo);
         for attempt in 1..=3 {
             match self.client.get(&url).send() {
-                Ok(r) if r.status() == 200 => {
-                    return r
-                        .json()
-                        .map_err(|_| Error::new(4, "GitHub API HTTP 200，响应不是有效 JSON"));
-                }
+                Ok(r) if r.status() == 200 => match r.bytes() {
+                    Ok(data) => {
+                        return serde_json::from_slice(&data)
+                            .map_err(|_| Error::new(4, "GitHub API HTTP 200，响应不是有效 JSON"));
+                    }
+                    Err(_) if attempt == 3 => {
+                        return Err(Error::new(4, "GitHub 响应读取超时或中断"));
+                    }
+                    Err(_) => std::thread::sleep(self.retry_delay),
+                },
                 Ok(r)
                     if attempt == 3
                         || !matches!(r.status().as_u16(), 408 | 500 | 502 | 503 | 504) =>
@@ -228,16 +233,19 @@ impl Provider {
 
     /// 正式频道优先使用 latest，预发布频道按版本优先级跨页比较。
     pub(super) fn github_latest(&self, p: &Project, channel: Channel) -> Result<Release> {
+        let available = |r: &Release| {
+            r.allowed(channel) && (p.repo != crate::project::ASH_ARMS_REPO || !r.assets.is_empty())
+        };
         if channel == Channel::Stable {
             let r = release(&self.github_get(p, "/latest")?, &p.repo)?;
-            if r.allowed(channel) {
+            if available(&r) {
                 return Ok(r);
             }
         }
         let mut best: Option<Release> = None;
         for page in 1.. {
             let (releases, more) = self.github_page(p, page, 100)?;
-            for r in releases.into_iter().filter(|r| r.allowed(channel)) {
+            for r in releases.into_iter().filter(available) {
                 if let Some(b) = &best
                     && !version::newer(&r.tag, &b.tag)?
                 {

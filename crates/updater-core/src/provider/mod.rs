@@ -163,6 +163,7 @@ pub(crate) fn client(settings: &Settings, download: bool) -> Result<Client> {
     };
     let mut builder = Client::builder()
         .redirect(policy)
+        .gzip(!download)
         .user_agent(concat!("MaaAshArmsUpdater/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(if download { 1800 } else { 30 }));

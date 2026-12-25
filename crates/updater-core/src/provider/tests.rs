@@ -1,5 +1,61 @@
 use super::*;
 
+/// GitHub 在构建期间可能先上传其他架构，只自动选择已有 x64 整包的版本。
+#[test]
+fn ash_arms_pending_assets() {
+    let mut project = demo();
+    project.repo = "melancholyFishAndWater/MaaAshArms".into();
+    let incomplete = json!({"tag_name":"v3","assets":[{"name":"MaaAshArms-win-aarch64-v3.zip","browser_download_url":"https://github.com/arm"}]});
+    let previous = json!({"tag_name":"v2","assets":[{"name":"MaaAshArms-win-x86_64-v2.zip","browser_download_url":"https://github.com/x64"}]});
+    let (api, _) = server(vec![
+        (200, "", json!([incomplete, previous])),
+        (200, "", incomplete.clone()),
+        (200, "", json!([incomplete, previous])),
+        (200, "", incomplete),
+    ]);
+    for channel in [Channel::Beta, Channel::Stable] {
+        let r = api
+            .check(&project, Source::Github, channel, &mut vec![])
+            .unwrap();
+        assert_eq!(r.tag, "v2");
+        assert_eq!(r.select(None).unwrap().name, "MaaAshArms-win-x86_64-v2.zip");
+    }
+    assert!(api.by_tag(&project, "v3").unwrap().select(None).is_err());
+}
+
+/// 实测未压缩的发布列表会超过查询超时，验证客户端能协商并解析 gzip。
+#[test]
+fn compressed_releases() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut api = Provider::new(&Settings {
+        proxy: Some(String::new()),
+        ..Default::default()
+    })
+    .unwrap();
+    api.github = format!("http://{}", listener.local_addr().unwrap());
+    let request = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let headers = BufReader::new(&stream)
+            .lines()
+            .map_while(std::result::Result::ok)
+            .take_while(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        // gzip 压缩后的 [{"tag_name":"v3"}]。
+        let bytes = [
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 10, 139, 174, 86, 42, 73, 76, 143, 207, 75, 204, 77, 85,
+            178, 82, 42, 51, 86, 170, 141, 5, 0, 209, 26, 147, 104, 19, 0, 0, 0,
+        ];
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",bytes.len()).unwrap();
+        stream.write_all(&bytes).unwrap();
+        headers
+    });
+    let rows = api.versions(&demo(), 1).unwrap();
+    assert_eq!(rows[0].tag, "v3");
+    assert!(request.join().unwrap().contains("accept-encoding: gzip"));
+}
+
 /// 检测时 CDK 为空。无密钥时只选原标签的 Windows x64 整包。
 #[test]
 fn ash_arms_sources() {
