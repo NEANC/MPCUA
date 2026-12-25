@@ -590,12 +590,12 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         install::recover(&p.root, &p.project)?;
         let next = crate::load_project(&p.root)?;
         let s = &session.settings;
-        if session.startup_link_failed {
+        if session.startup_link_failed
+            || matches!(choice.as_str(), "5" | "x")
+            || next != p
+            || previous != (s.source, s.channel)
+        {
             session.startup_link_failed = false;
-            latest = Latest::check(&next, s, "");
-        } else if matches!(choice.as_str(), "5" | "x") {
-            latest = Latest::check(&next, s, "");
-        } else if next != p || previous != (s.source, s.channel) {
             latest = Latest::check(&next, s, "");
         }
         p = next;

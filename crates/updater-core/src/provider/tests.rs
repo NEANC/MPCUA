@@ -493,7 +493,9 @@ fn cdk_lookup() {
     assert!(err.message.contains("CDK 无效") && !err.message.contains("private"));
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 6);
-    for pair in sent.chunks_exact(2) {
+    let (pairs, remainder) = sent.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for pair in pairs {
         assert!(pair[0].contains("current_version=v1.0.0-beta.110&cdk=&"));
         assert!(pair[1].contains("current_version=v1.0.0-beta.113&cdk=private&"));
         assert!(pair.iter().all(|line| line.contains("channel=beta")
