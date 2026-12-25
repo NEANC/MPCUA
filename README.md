@@ -5,8 +5,9 @@
 ## 使用
 
 1. 结束任务并退出 MaaAshArms。把 `MaaAshArmsUpdater.exe` 放到 `MaaAshArms.exe` 和 `interface.json` 所在目录。首次使用请先从 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases) 下载并解压 Windows x86_64 整包。空目录无法直接安装。
-2. 双击更新器。需要 GitHub 代理时按 `4` 输入地址。需要 MirrorChyan 加速时按 `5` 输入或粘贴 CDK。两项都可跳过。
-3. 按 `1` 检查更新，核对目标版本后按 `1` 下载并安装。在提示时确认。看到“更新完成”后再启动客户端。
+2. 双击更新器。若看到“启动失败”，请查看错误提示，按回车确认退出。若提示找不到客户端，请确认上述三个文件在同一文件夹内，再双击更新器。
+3. 需要 GitHub 代理时按 `4` 输入地址。需要 MirrorChyan 加速时按 `5` 输入或粘贴 CDK。两项都可跳过。
+4. 按 `1` 检查更新，核对目标版本后按 `1` 下载并安装。在提示时确认。看到“更新完成”后再启动客户端。
 
 主菜单直接显示常用设置。按 `6` 切换来源，`7` 切换频道，`8` 调整 GitHub 下载线程，`9` 查看项目信息。`R` 只重置常用设置，清除 CDK 请按 `X`。
 

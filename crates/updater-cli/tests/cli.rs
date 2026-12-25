@@ -201,6 +201,38 @@ fn persistent_settings() {
     }
 }
 
+/// 单独启动给出同目录放置说明，重定向和子命令保持非交互退出。
+#[test]
+fn standalone_startup_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let exe = folder.path().join("MaaAshArmsUpdater.exe");
+    fs::copy(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"), &exe).unwrap();
+    let other = fixture(true);
+    let mut command = Command::new(&exe);
+    command
+        .current_dir(other.path())
+        .env_remove("MAAASHARMS_MIRRORCHYAN_CDK");
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let message = String::from_utf8(output.stderr).unwrap();
+    for text in [
+        "找不到同目录的 interface.json",
+        "MaaAshArmsUpdater.exe",
+        "MaaAshArms.exe",
+        "同一文件夹",
+        "重新双击",
+    ] {
+        assert!(message.contains(text), "缺少 {text}，实际输出为 {message}");
+    }
+    assert!(!message.contains("回车") && output.stdout.is_empty());
+    let info = command.arg("info").arg("--json").output().unwrap();
+    assert_eq!(info.status.code(), Some(3));
+    let json: Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(json["error"]["code"], 3);
+    assert!(info.stderr.is_empty());
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+}
+
 /// 空目录或只有 PI 时，即使指定标签、代理和自动确认也不能开始下载。
 #[test]
 fn missing_client() {

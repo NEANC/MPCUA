@@ -7,7 +7,11 @@ use args::{Args, Cdk, Command};
 use clap::Parser;
 use output::*;
 use serde_json::json;
-use std::{env, process::ExitCode};
+use std::{
+    env,
+    io::{self, IsTerminal},
+    process::ExitCode,
+};
 use updater_core::{
     Error, Project, Result, install,
     provider::{Channel, Provider, Source},
@@ -172,6 +176,22 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
     Ok(0)
 }
 
+/// 双击启动时保留错误窗口，脚本和重定向输入不等待确认。
+fn startup_error(error: &Error) {
+    eprintln!(
+        "\n  MaaAshArmsUpdater v{}  ·  启动失败\n\n  错误 · {error}",
+        env!("CARGO_PKG_VERSION")
+    );
+    if error.code == 3 {
+        eprintln!(
+            "\n  请将更新器放入 MaaAshArms 安装目录。\n  确认以下三个文件在同一文件夹内，然后重新双击更新器。\n\n    MaaAshArms.exe\n    interface.json\n    MaaAshArmsUpdater.exe"
+        );
+    }
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let _ = menu::ask("\n  按回车键确认并退出");
+    }
+}
+
 /// 参数错误只输出本地提示，避免回显误传的密钥。
 fn main() -> ExitCode {
     let key = take_key();
@@ -212,6 +232,8 @@ fn main() -> ExitCode {
         Err(e) => {
             if machine {
                 println!("{}", json!({"status":"error","error":e}))
+            } else if env::args_os().len() == 1 {
+                startup_error(&e);
             } else {
                 eprintln!("错误 · {e}")
             };
