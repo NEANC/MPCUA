@@ -6,12 +6,12 @@
 
 1. 结束任务并退出 MaaAshArms。把 `MaaAshArmsUpdater.exe` 放到 `MaaAshArms.exe` 和 `interface.json` 所在目录。首次使用请先从 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases) 下载并解压 Windows x86_64 整包。空目录无法直接安装。
 2. 双击更新器，主菜单会自动检查并显示最新版本。若提示“未找到 interface.json”，按任意键退出，确认上述三个文件在同一文件夹内，再双击更新器。也可在命令行使用 `--project` 指定项目目录。
-3. 需要 GitHub 代理时按 `4` 输入地址。需要 MirrorChyan 加速时按 `5` 输入或粘贴 CDK。两项都可跳过。
+3. 需要 GitHub 代理时按 `4` 输入地址。需要使用 MirrorChyan 时按 `5` 输入或粘贴 CDK，也可留空跳过。
 4. 按 `1` 查看更新摘要，按 `2` 可查看完整更新日志。有新版时，在摘要页按 `1` 下载并安装，按提示确认。看到“更新完成”后再启动客户端。
 
-启动检查不使用 CDK。查询较慢时可先操作菜单，按 `1` 查看结果。检查失败后按 `1` 重试。菜单固定优先检查 MirrorChyan，失败后回退 GitHub。更改频道、GitHub 代理或本地版本后会重新检查。返回主菜单或调整下载线程时复用已有结果。
+没有 CDK 时，启动检查匿名查询 MirrorChyan，失败后回退 GitHub。有本机保存或环境变量 CDK 时，启动检查会携带 CDK，并按客户端当前版本查询 MirrorChyan。若有更新，响应可能已经包含下载链接，MirrorChyan 可能在用户确认安装前扣减一次额度。按 `1` 查看摘要时会复用启动时取得的链接。若下载该链接失败，更新器会匿名刷新版本；用户再次选择安装时会先确认是否重新申请链接，确认后可能再扣一次额度。查询较慢时可先操作菜单，按 `1` 查看结果。检查失败后按 `1` 重试。更改频道、GitHub 代理或本地版本后会重新检查。返回主菜单或调整下载线程时复用已有结果。
 
-主菜单直接显示常用设置。按 `6` 切换更新频道，`7` 调整 GitHub 下载线程，`8` 查看项目信息。旧设置中的更新来源会自动改为 MirrorChyan 优先并回退 GitHub。命令行的 `--source` 参数仍按指定来源工作。`R` 只重置常用设置，清除 CDK 请按 `X`。
+主菜单直接显示常用设置。按 `6` 切换更新频道，`7` 调整 GitHub 下载线程，`8` 查看项目信息。菜单检查固定优先 MirrorChyan，失败后回退 GitHub。旧设置中的更新来源会自动改为这一行为。命令行的 `--source` 参数仍按指定来源工作。`R` 只重置常用设置，清除 CDK 请按 `X`。
 
 主菜单和项目信息显示 `MaaAshArms.exe` 对应的 UI。更新器读取入口的 Windows 产品名和文件描述，再核对运行库位置。若入口与唯一的运行库布局矛盾，显示“未知”。`info --json` 的 `client_ui` 字段对应 `MXU`、`MFAAvalonia` 或 `null`。
 
@@ -19,7 +19,7 @@
 
 **界面识别只用于显示。** 更新器不会按当前 UI 筛选发行包，更新后 UI 可能改变。全量包仍须包含 `maafw/MaaFramework.dll`，仅有旧版 `runtimes/` 布局的 MFAAvalonia 包无法通过全量安装校验。
 
-菜单修改的 GitHub 代理、来源、频道和线程数会自动保存到客户端目录下的 `.maa-updater/settings.json`，下次打开菜单时恢复。更新和回滚不会覆盖它。CDK 和有效期不写入此文件。命令行子命令独立使用参数和默认值，不读写菜单设置或已保存的 CDK。
+菜单修改的 GitHub 代理、频道和线程数会自动保存到客户端目录下的 `.maa-updater/settings.json`，下次打开菜单时恢复。更新和回滚不会覆盖它。CDK 和有效期不写入此文件。命令行子命令独立使用参数和默认值，不读写菜单设置或已保存的 CDK。
 
 默认使用 Beta 频道，可获取内测版和正式版。安装确认页会显示实际来源、包型和下载大小。两种更新均保留 `config/`、`debug/`、`logs/` 和本更新器。
 
@@ -55,17 +55,17 @@
 
 本项目的 [镜像发布流程](https://github.com/melancholyFishAndWater/MaaAshArms/blob/main/.github/workflows/mirrorchyan_release.yml) 使用 `MaaAshArms` 多平台资源。更新器请求 `windows/amd64`，在 `current_version` 中传入本地版本。按照 [下载与安装](https://github.com/MirrorChyan/docs/blob/main/Integration.md#下载与安装) 和 [增量更新指南](https://github.com/MirrorChyan/docs/blob/main/Incremental.md)，以授权响应中的 `update_type` 决定包型，使用同一响应的地址和摘要，单连接下载。链接过期请重新检查更新。
 
-菜单检查和 `check` 使用空 CDK。用户确认下载后才申请一次链接。给 `update --yes` 提供 CDK 时，一次请求即可获取版本与可用的下载链接。自动模式下，镜像检查失败且尚未选定版本时通过 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases) 查版本。已选定版本后，缺少 CDK、镜像未提供链接或授权失败只尝试同标签的 GitHub 全量包。校验失败立即停止。
+主菜单在没有 CDK 时匿名查询；存在 CDK 时，启动检查会以客户端当前版本查询 MirrorChyan，并在有新版时复用响应中的下载链接。命令行 `check` 始终使用空 CDK。自动模式下，携带 CDK 的启动查询失败后会匿名重查；匿名查询也失败时回退到 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases)。下载链接缺失或授权失败时，自动模式按同一目标版本回退 GitHub 全量包。校验失败立即停止。
 
 按 `5` 输入 CDK 时每个字符显示为 `*`，回车后显示接收的字符数并自动查询状态和有效期，留空回车取消。返回主菜单不会重复查询。错误码见 [MirrorChyan 文档](https://github.com/MirrorChyan/docs/blob/main/ErrorCode.md)。
 
 输入后自动查询、按 `C` 手动查询和 `cdk check` 都先用空 CDK 向 MirrorChyan 获取最新版本，再把该版本原样作为 `current_version`，携带 CDK 查询同一频道和平台。第一步失败就停止，不发送 CDK。第二步未返回 `cdk_expired_time` 时显示“未知”，不会为获取有效期而重试下载授权。
 
-按[官方说明](https://github.com/MirrorChyan/docs/blob/main/Integration.md#下载与安装)，单纯检查版本不扣次数，申请下载地址会扣次数。若两次请求之间恰好发布了新版本，服务端仍可能返回下载地址并扣次。实际安装时仍用本地版本申请下载。
+按[官方说明](https://github.com/MirrorChyan/docs/blob/main/Integration.md#下载与安装)，单纯检查版本不扣次数，申请下载地址会扣次数。`5` 输入后自动查询、`C` 手动查询和 `cdk check` 均先匿名获取最新版本，再携带 CDK 查询同一版本，因此这两个步骤之间若恰好发布新版本，服务端仍可能返回下载地址并扣次。主菜单启动时携带 CDK 的查询则使用本地当前版本，若有新版可能直接返回下载地址。命令行 `check` 始终空 CDK。
 
 ### CDK 保存与清除
 
-菜单输入的 CDK 查询成功且未显示过期后，会**自动加密保存**到 `.maa-updater/credentials.dat`。主菜单的“CDK 存储”显示保存结果。查询或写入失败会保留原文件，可按 `C` 重新验证。下次打开菜单只在本机读取，显示“已从本机加载”，不会自动消耗查询额度。按 `C` 可查看有效期。更新、回滚和重置常用设置均不会替换凭据。
+菜单输入的 CDK 查询成功且未显示过期后，会**自动加密保存**到 `.maa-updater/credentials.dat`。主菜单的“CDK 存储”显示保存结果。查询或写入失败会保留原文件，可按 `C` 重新验证。下次打开菜单会读取本机凭据，并在启动检查时携带它查询 MirrorChyan；若有新版，该次查询可能申请下载链接并扣减额度。按 `C` 可查看有效期。更新、回滚和重置常用设置均不会替换凭据。
 
 按 `X` 清除当前 CDK 和本机凭据文件，保留设置和回滚备份。停用临时更新器时可先按 `X` 再删除 EXE。不要分享凭据文件。换电脑或 Windows 账户后若无法读取，请按 `5` 重新输入。
 
