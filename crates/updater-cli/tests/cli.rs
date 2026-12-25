@@ -57,6 +57,14 @@ fn unattended() {
             2,
         ),
         (vec!["check", "--yes"], 2),
+        (
+            vec!["cdk", "check", "--proxy", "http://localhost", "--yes"],
+            2,
+        ),
+        (
+            vec!["update", "--proxy", "http://localhost:7890/path", "-y"],
+            2,
+        ),
         (vec!["rollback", "--proxy", "http://localhost"], 2),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
@@ -92,7 +100,7 @@ fn bundled_menu() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"4\n3\n8\n0\n6\n0\n")
+        .write_all(b"8\n8\n4\nsocks5h://127.0.0.1:31088\n4\n2\n6\n2\n7\n1\nr\n9\n0\n")
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
@@ -104,18 +112,56 @@ fn bundled_menu() {
         "[1] 检查更新",
         "[2] 指定版本",
         "[3] 回滚版本",
-        "[5] MirrorChyan",
+        "[4] GitHub 代理",
+        "[5] 输入或更换 CDK",
+        "[6] 更新来源      GitHub",
+        "[7] 更新频道      正式版",
+        "[8] 下载线程      8",
+        "[9] 项目信息",
         "项目 ID",
-        "下载线程      8",
+        "GitHub 代理   手动指定",
+        "GitHub 代理   直连",
+        "GitHub 代理   跟随系统环境",
+        "更新前请退出 MaaAshArms。\n",
     ] {
         assert!(text.contains(word), "缺少 {word}")
     }
+    assert!(!text.contains("更新设置") && !text.contains("MirrorChyan 管理"));
+    assert!(!text.contains("127.0.0.1:31088"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
         "MaaAshArmsUpdater 1.0.0"
     );
+}
+
+/// 空目录或只有 PI 时，即使指定标签、代理和自动确认也不能开始下载。
+#[test]
+fn missing_client() {
+    let dir = fixture(true);
+    fs::remove_file(dir.path().join("MaaAshArms.exe")).unwrap();
+    for count in [1, 0] {
+        let out = Command::new(env!("CARGO_BIN_EXE_MaaAshArmsUpdater"))
+            .arg("-p")
+            .arg(dir.path())
+            .args([
+                "update",
+                "--tag",
+                "v1.0.0-beta.113",
+                "--proxy",
+                "http://127.0.0.1:1",
+                "--yes",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), count);
+        if count == 1 {
+            fs::remove_file(dir.path().join("interface.json")).unwrap();
+        }
+    }
 }
 
 /// 环境变量只提供会话凭据，查看和清除 CDK 不应触发查询或显示明文。
@@ -132,18 +178,14 @@ fn cdk_menu() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"5\n3\n0\n0\n")
-        .unwrap();
+    child.stdin.take().unwrap().write_all(b"x\nc\n0\n").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("CDK 状态    已设置（未验证）"));
     assert!(text.contains("CDK 状态    未设置"));
+    assert!(text.contains("请先提供本次使用的 CDK"));
     assert!(!text.contains("正在查询") && !text.contains("private"));
 }
 
@@ -206,13 +248,13 @@ fn resident_menu() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"6\n0\n").unwrap();
+    child.stdin.take().unwrap().write_all(b"9\n0\n").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8(out.stdout)
             .unwrap()
-            .matches("[6]")
+            .matches("[9]")
             .count(),
         2
     );

@@ -105,6 +105,46 @@ fn ash_arms_sources() {
     );
 }
 
+/// 镜像查询和 CDK 直连，按标签回退与手动浏览共用 GitHub 代理。
+#[test]
+fn github_proxy_routing() {
+    let (mirror, mirror_calls) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"cdk_expired_time":2000000000}}),
+        ),
+    ]);
+    let (github, github_calls) = server(vec![
+        (200, "", json!({"tag_name":"v2"})),
+        (200, "", json!([])),
+    ]);
+    let mut api = Provider::new(&Settings {
+        proxy: Some(github.github),
+        ..Settings::default()
+    })
+    .unwrap();
+    api.mirror = mirror.mirror;
+    api.github = "http://github.invalid".into();
+    let mut warnings = vec![];
+    let p = demo();
+    let release = api
+        .check(&p, Source::Auto, Channel::Beta, &mut warnings)
+        .unwrap();
+    api.resolve(&p, release, Source::Auto, Channel::Beta, "", &mut warnings)
+        .unwrap();
+    api.versions(&p, 1).unwrap();
+    api.check_cdk(&p, Channel::Beta, "private").unwrap();
+    let github = github_calls.lock().unwrap();
+    let mirror = mirror_calls.lock().unwrap();
+    assert_eq!((github.len(), mirror.len()), (2, 2));
+    assert!(github[0].contains("github.invalid/repos/org/demo/releases/tags/v2"));
+    assert!(github[1].contains("github.invalid/repos/org/demo/releases?"));
+    assert!(mirror[1].starts_with("GET /api/resources/") && mirror[1].contains("cdk=private"));
+    assert!(warnings.is_empty());
+}
+
 /// 大量 Alpha 记录挤满第一页时，Beta 检测仍应找到后续页的可用版本。
 #[test]
 fn release_after_first_page() {

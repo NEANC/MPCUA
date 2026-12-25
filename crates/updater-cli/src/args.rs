@@ -24,10 +24,10 @@ pub struct Args {
 
 #[derive(clap::Args)]
 pub struct Network {
-    /// 代理 URL，不接受凭据
+    /// 仅为 GitHub API 和下载设置 HTTP、HTTPS 或 SOCKS5 代理，不接受凭据
     #[arg(long, conflicts_with = "no_proxy")]
     proxy: Option<String>,
-    /// 忽略环境代理并直连
+    /// GitHub 忽略系统和环境代理，直接连接
     #[arg(long)]
     no_proxy: bool,
 }
@@ -124,10 +124,8 @@ pub enum Command {
 }
 #[derive(Subcommand)]
 pub enum Cdk {
-    /// 查询有效期，可能消耗一次下载额度
+    /// 直连 MirrorChyan 查询有效期，可能消耗一次下载额度
     Check {
-        #[command(flatten)]
-        net: Network,
         /// 授权本次查询
         #[arg(short = 'y', long)]
         yes: bool,

@@ -161,5 +161,11 @@ pub fn fetch(
     } else {
         1
     };
-    transfer(&client(settings, true)?, asset, workers, path, notify)
+    transfer(
+        &client(settings, source, true)?,
+        asset,
+        workers,
+        path,
+        notify,
+    )
 }

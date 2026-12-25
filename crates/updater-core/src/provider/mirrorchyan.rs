@@ -45,7 +45,7 @@ impl Provider {
             .as_deref()
             .ok_or_else(|| Error::new(4, "项目未声明镜像资源"))?;
         let mut request = self
-            .client
+            .mirror_client
             .get(format!("{}/api/resources/{rid}/latest", self.mirror))
             .query(&[
                 ("user_agent", "MaaAshArmsUpdater"),

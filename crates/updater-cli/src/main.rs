@@ -141,8 +141,8 @@ fn run(args: Args, mut key: String) -> Result<u8> {
                 versions(&p, &rows, page)
             }
         }
-        Some(Command::Cdk(Cdk::Check { net, yes })) => {
-            let provider = Provider::new(&net.settings()?)?;
+        Some(Command::Cdk(Cdk::Check { yes })) => {
+            let provider = Provider::new(&Default::default())?;
             Mode { machine, yes }.confirm("查询可能消耗一次当日下载额度，继续吗")?;
             if key.is_empty() && !machine && !yes {
                 key = menu::read_key()?

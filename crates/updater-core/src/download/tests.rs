@@ -40,6 +40,7 @@ fn github_asset_api() {
             proxy: Some(String::new()),
             ..Default::default()
         },
+        Source::Github,
         true,
     )
     .unwrap();
@@ -54,7 +55,16 @@ use std::{io::BufRead, net::TcpListener, sync::Mutex};
 fn transfer_modes() {
     for single in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/secret", listener.local_addr().unwrap());
+        let local = format!("http://{}", listener.local_addr().unwrap());
+        let (source, url, proxy) = if single {
+            (
+                Source::Mirrorchyan,
+                format!("{local}/secret"),
+                "http://127.0.0.1:1".into(),
+            )
+        } else {
+            (Source::Github, "http://github.invalid/asset".into(), local)
+        };
         let server = std::thread::spawn(move || {
             for _ in 0..if single { 1 } else { 2 } {
                 let (mut c, _) = listener.accept().unwrap();
@@ -64,6 +74,9 @@ fn transfer_modes() {
                     .take_while(|l| !l.is_empty())
                     .collect();
                 let headers = request.join("\n").to_ascii_lowercase();
+                if !single {
+                    assert!(headers.starts_with("get http://github.invalid/asset "));
+                }
                 let (status, body) = if single {
                     assert!(!headers.contains("range:"));
                     ("200 OK", "abcdefgh")
@@ -85,9 +98,10 @@ fn transfer_modes() {
         let path = dir.path().join("one.zip");
         let client = client(
             &Settings {
-                proxy: Some(String::new()),
+                proxy: Some(proxy),
                 ..Default::default()
             },
+            source,
             true,
         )
         .unwrap();

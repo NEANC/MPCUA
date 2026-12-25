@@ -63,8 +63,13 @@ pub fn ask(prompt: &str) -> Result<String> {
 
 /// 展示本地项目识别依据。
 pub fn info(p: &Project) {
+    let (multi, platform) = match p.multiplatform {
+        Some(true) => ("是", "windows / amd64"),
+        Some(false) => ("否", "省略"),
+        None => ("未知", "未知"),
+    };
     println!(
-        "  项目 ID      {}\n  PI 协议版本  {}\n  项目版本     {}\n  客户端入口   {}\n  项目目录     {}\n  声明仓库     {}\n  更新仓库     {}\n  识别方式     {}\n  镜像 RID     {}\n  镜像状态     {}",
+        "  项目 ID      {}\n  PI 协议版本  {}\n  项目版本     {}\n  客户端入口   {}\n  项目目录     {}\n  声明仓库     {}\n  更新仓库     {}\n  识别方式     {}\n  镜像 RID     {}\n  多平台       {multi}\n  平台参数     {platform}\n  镜像状态     {}",
         p.project,
         p.interface_version,
         p.current_version,
@@ -91,117 +96,79 @@ fn channel(c: Channel) -> &'static str {
     }
 }
 
-/// 显示会话设置，手动代理只展示是否已设置。
-fn settings(s: &mut Settings) -> Result<()> {
-    loop {
-        let proxy = match s.proxy.as_deref() {
-            None => "跟随系统环境",
-            Some("") => "直连",
-            Some(_) => "手动指定",
-        };
-        println!(
-            "\n  [1] 更新频道      {}\n  [2] 更新来源      {}\n  [3] 下载线程      {}\n  [4] 代理设置      {}\n  [5] 重置本次设置\n  [0] 返回\n\n  设置仅在本次运行期间有效。MirrorChyan 固定使用单连接。",
-            channel(s.channel),
-            source(s.source),
-            s.threads,
-            proxy
-        );
-        match ask("请选择操作")?.as_str() {
-            "1" => {
-                s.channel = match ask("[1] 正式版  [2] Beta  [3] Alpha  [0] 返回")?.as_str() {
-                    "1" => Channel::Stable,
-                    "2" => Channel::Beta,
-                    "3" => Channel::Alpha,
-                    _ => continue,
+/// 从主界面直接修改单项设置，取消或输入错误时保留原值。
+fn setting(choice: &str, s: &mut Settings) -> Result<()> {
+    match choice {
+        "4" => {
+            println!("GitHub 代理示例  http://127.0.0.1:10809 或 socks5://127.0.0.1:10809");
+            let input = ask("输入无凭据的代理地址，或 [1] 跟随系统环境  [2] 直连  [0] 返回")?;
+            s.proxy = match input.as_str() {
+                "0" | "" => return Ok(()),
+                "1" => None,
+                "2" => Some(String::new()),
+                _ => {
+                    validate_proxy(&input)?;
+                    Some(input)
                 }
-            }
-            "2" => {
-                s.source = match ask("[1] 自动  [2] GitHub  [3] MirrorChyan  [0] 返回")?.as_str()
-                {
-                    "1" => Source::Auto,
-                    "2" => Source::Github,
-                    "3" => Source::Mirrorchyan,
-                    _ => continue,
-                }
-            }
-            "3" => match ask("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
-                Ok(n @ 1..=32) => s.threads = n,
-                Ok(0) => (),
-                _ => println!("请填写 1～32 之间的整数"),
-            },
-            "4" => {
-                s.proxy = match ask("[1] 跟随环境  [2] 手动指定  [3] 直连  [0] 返回")?.as_str()
-                {
-                    "1" => None,
-                    "2" => {
-                        let url = ask("请输入不含凭据的代理地址，0 返回")?;
-                        if url == "0" {
-                            continue;
-                        }
-                        if let Err(e) = validate_proxy(&url) {
-                            eprintln!("{e}");
-                            continue;
-                        }
-                        Some(url)
-                    }
-                    "3" => Some(String::new()),
-                    _ => continue,
-                }
-            }
-            "5" => *s = Settings::default(),
-            "0" => return Ok(()),
-            _ => println!("请输入菜单编号"),
+            };
         }
+        "6" => {
+            s.source = match ask("[1] 自动  [2] GitHub  [3] MirrorChyan  [0] 返回")?.as_str() {
+                "1" => Source::Auto,
+                "2" => Source::Github,
+                "3" => Source::Mirrorchyan,
+                _ => return Ok(()),
+            }
+        }
+        "7" => {
+            s.channel = match ask("[1] 正式版  [2] Beta  [3] Alpha  [0] 返回")?.as_str() {
+                "1" => Channel::Stable,
+                "2" => Channel::Beta,
+                "3" => Channel::Alpha,
+                _ => return Ok(()),
+            }
+        }
+        "8" => match ask("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
+            Ok(n @ 1..=32) => s.threads = n,
+            Ok(0) => (),
+            _ => println!("请填写 1～32 之间的整数"),
+        },
+        "r" => *s = Settings::default(),
+        _ => println!("请输入菜单编号或快捷键"),
     }
+    Ok(())
 }
 
-/// 输入前说明额度影响，回车后查询一次。重新显示菜单时复用本次结果。
-fn mirror(p: &Project, session: &mut Session) -> Result<()> {
-    loop {
-        let (multi, platform) = match p.multiplatform {
-            Some(true) => ("是", "windows / amd64"),
-            Some(false) => ("否", "省略"),
-            None => ("未知", "未知"),
-        };
-        let (status, until) = session.cdk_info();
-        println!(
-            "\n  资源标识    {}\n  多平台      {multi}\n  平台参数    {platform}\n  镜像状态    {}\n  CDK 状态    {status}\n  有效期      {until}\n\n  [1] 输入或更换 CDK\n  [2] 查询 CDK 状态和有效期\n  [3] 清除当前 CDK\n  [0] 返回",
-            p.rid.as_deref().unwrap_or("未声明"),
-            p.mirror_status(),
-        );
-        match ask("请选择操作")?.as_str() {
-            "1" | "2" if !p.mirror_enabled => println!("{}", p.mirror_status()),
-            "2" if session.key.is_empty() => println!("请先提供本次使用的 CDK"),
-            choice @ ("1" | "2") => {
-                if choice == "1" {
-                    println!("回车后自动查询 CDK 状态，可能消耗一次当日下载额度。");
-                    match read_key() {
-                        Ok(key) => session.key = key,
-                        Err(e) => {
-                            eprintln!("提示 · {e}，CDK 保持不变");
-                            continue;
-                        }
-                    }
-                } else {
-                    Mode::default().confirm("查询可能消耗一次当日下载额度，继续吗")?;
-                }
-                println!("正在查询 CDK 状态...");
-                let settings = &session.settings;
-                session.cdk = match Provider::new(settings)
-                    .and_then(|api| api.check_cdk(p, settings.channel, &session.key))
-                {
-                    Ok(until) => CdkStatus::Checked(until),
-                    Err(e) => CdkStatus::Failed(e.message),
-                };
-            }
-            "3" => {
-                session.key.clear();
-                session.cdk = CdkStatus::Unchecked
-            }
-            "0" => return Ok(()),
-            _ => println!("请输入菜单编号"),
-        }
+/// 输入或主动查询时直连一次，主菜单复用本次结果。
+fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
+    if !p.mirror_enabled {
+        return Err(Error::new(4, p.mirror_status()));
     }
+    if enter {
+        println!("回车后自动查询 CDK 状态，可能消耗一次当日下载额度。");
+        match read_key() {
+            Ok(key) => session.key = key,
+            Err(e) => {
+                eprintln!("提示 · {e}，CDK 保持不变");
+                return Ok(());
+            }
+        }
+    } else {
+        if session.key.is_empty() {
+            println!("请先提供本次使用的 CDK");
+            return Ok(());
+        }
+        Mode::default().confirm("查询可能消耗一次当日下载额度，继续吗")?;
+    }
+    println!("正在查询 CDK 状态...");
+    let settings = &session.settings;
+    session.cdk = match Provider::new(settings)
+        .and_then(|api| api.check_cdk(p, settings.channel, &session.key))
+    {
+        Ok(until) => CdkStatus::Checked(until),
+        Err(e) => CdkStatus::Failed(e.message),
+    };
+    Ok(())
 }
 
 /// 只展示本地备份信息，不初始化网络客户端。
@@ -325,35 +292,45 @@ pub fn run(mut p: Project, key: String) -> Result<()> {
         } else {
             source(s.source)
         };
+        let proxy = match s.proxy.as_deref() {
+            None => "跟随系统环境",
+            Some("") => "直连",
+            Some(_) => "手动指定",
+        };
+        let (status, until) = session.cdk_info();
         println!(
             "\n  MaaAshArmsUpdater v{}  ·  灰烬战线小助手整包更新\n\
-             \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n\
-             \n  更新频道    {}\n  更新来源    {provider}\n  MirrorChyan {}\n  CDK 状态    {}\n  本地备份    {backup}\n\
-             \n  [1] 检查更新\n  [2] 指定版本\n  [3] 回滚版本\n  [4] 更新设置\n  [5] MirrorChyan 管理\n  [6] 项目信息\n\n  [0] 退出\n\
-             \n  更新前请退出 MaaAshArms。可在 [5] 输入本次使用的 CDK。\n",
+             \n  项目名称    {}\n  当前版本    {}\n  客户端      MXU · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
+             \n  MirrorChyan {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n\
+             \n  [1] 检查更新    [2] 指定版本    [3] 回滚版本\n\
+             \n  常用设置（仅本次运行有效）\n  [4] GitHub 代理   {proxy}\n  [5] 输入或更换 CDK\n  [6] 更新来源      {provider}\n  [7] 更新频道      {}\n  [8] 下载线程      {}（仅 GitHub）\n\
+             \n  [9] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
+             \n  更新前请退出 MaaAshArms。\n",
             env!("CARGO_PKG_VERSION"),
             p.label,
             p.current_version,
             directory(&p),
-            channel(s.channel),
             p.mirror_status(),
-            session.cdk_info().0
+            channel(s.channel),
+            s.threads,
         );
-        let result = match ask("请选择操作")?.as_str() {
+        let result = match ask("请选择操作")?.to_ascii_lowercase().as_str() {
             "1" => update(&p, &mut session, false),
             "2" => update(&p, &mut session, true),
             "3" => rollback_menu(&p),
-            "4" => settings(&mut session.settings),
-            "5" => mirror(&p, &mut session),
-            "6" => {
+            "5" => cdk(&p, &mut session, true),
+            "c" => cdk(&p, &mut session, false),
+            "x" => {
+                session.key.clear();
+                session.cdk = CdkStatus::Unchecked;
+                Ok(())
+            }
+            "9" => {
                 info(&p);
                 Ok(())
             }
             "0" => return Ok(()),
-            _ => {
-                println!("请输入菜单编号");
-                continue;
-            }
+            choice => setting(choice, &mut session.settings),
         };
         if let Err(e) = result {
             eprintln!("提示 · {e}")

@@ -180,7 +180,7 @@ impl Provider {
         }
         let url = format!("{}/repos/{}/releases{suffix}", self.github, p.repo);
         for attempt in 1..=3 {
-            match self.client.get(&url).send() {
+            match self.github_client.get(&url).send() {
                 Ok(r) if r.status() == 200 => match r.bytes() {
                     Ok(data) => {
                         return serde_json::from_slice(&data)
