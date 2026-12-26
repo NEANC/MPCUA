@@ -164,6 +164,8 @@ impl Provider {
         }
         let latest = self.mirror_release(p, channel, "", false)?;
         let data = self.mirror_get(p, channel, &latest.tag, key)?;
+        // 成功的查版响应必须含有可识别的版本，过期时间本身可以缺省。
+        remote_tag(data["version_name"].as_str().unwrap_or_default())?;
         Ok(data["cdk_expired_time"].as_i64())
     }
 }

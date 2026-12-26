@@ -287,7 +287,7 @@ fn github_proxy_routing() {
         (
             200,
             "",
-            json!({"code":0,"data":{"cdk_expired_time":2000000000}}),
+            json!({"code":0,"data":{"version_name":"v2","cdk_expired_time":2000000000}}),
         ),
     ]);
     let (github, github_calls) = server(vec![
@@ -596,4 +596,14 @@ fn startup_bad_platform() {
         .unwrap_err();
     assert_eq!(err.code, 7);
     assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+/// 即使业务码为零，空数据也不能作为保存新凭据的依据。
+#[test]
+fn cdk_rejects_missing_version() {
+    let (api, _) = server(vec![
+        (200, "", json!({"code":0, "data":{"version_name":"v2"}})),
+        (200, "", json!({"code":0, "data":{}})),
+    ]);
+    assert!(api.check_cdk(&demo(), Channel::Stable, "test-key").is_err());
 }
