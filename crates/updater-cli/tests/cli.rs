@@ -437,6 +437,8 @@ fn standalone_error() {
     ] {
         assert!(error.contains(label), "缺少 {label}");
     }
+    assert!(error.contains("错误：未找到 interface.json"));
+    assert_eq!(error.matches("--project").count(), 1);
     assert!(output.stdout.is_empty() && !error.contains("按任意键"));
     let output = Command::new(exe).args(["info", "--json"]).output().unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();

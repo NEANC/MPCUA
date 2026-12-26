@@ -16,7 +16,6 @@ indicatif = "0.18"
 console = "0.16"
 ctrlc = "3"
 chrono.workspace = true
-
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]

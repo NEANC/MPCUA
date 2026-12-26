@@ -73,11 +73,12 @@ impl Project {
             .canonicalize()
             .map_err(|_| Error::new(3, "项目目录不存在或无法访问"))?;
         let path = dir.join("interface.json");
-        let meta = fs::symlink_metadata(&path).map_err(|_| {
-            Error::new(
-                3,
-                "找不到同目录的 interface.json，请使用 --project 指定项目目录",
-            )
+        let meta = fs::symlink_metadata(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::new(3, "未找到 interface.json")
+            } else {
+                Error::new(3, "无法访问 interface.json，请检查读取权限")
+            }
         })?;
         if linked(&meta) || !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
             return Err(Error::new(3, "无效的项目声明文件"));

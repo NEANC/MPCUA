@@ -15,7 +15,6 @@ use updater_core::{
     provider::{Channel, Provider, Source},
     rollback, version,
 };
-
 use zeroize::Zeroizing;
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -178,7 +177,7 @@ fn startup_error(error: &Error) {
         eprintln!(
             "\n解决方案：\n\
              请使用 --project 命令指定项目目录。\n\n\
-             或将更新器放入 项目安装目录。\n\
+             或将更新器放入项目安装目录。\n\
              确认以下三个文件在同一文件夹内，然后重新双击更新器。\n\n\
              MaaPiCli.exe（M9A 项目使用 M9A.exe）\n\
              interface.json\n\
