@@ -106,13 +106,13 @@ pub fn read_key() -> Result<Zeroizing<String>> {
     Mode::default()
         .authorize()
         .map_err(|_| Error::new(11, "请在交互终端输入 CDK"))?;
-    println!("  回车确认，留空回车或按 Esc 取消。");
+    println!("  [Enter] 确认    [Esc] 返回    留空回车也可返回。");
     let key = read_masked().map_err(|_| Error::new(11, "无法读取 CDK"))?;
     let key = key.trim();
     if key.is_empty() {
         return Err(Error::new(130, "已取消输入"));
     }
-    println!("已接收 CDK（{} 个字符）", key.chars().count());
+    println!("  已接收 CDK（{} 个字符）", key.chars().count());
     Ok(key.to_owned().into())
 }
 
@@ -184,6 +184,11 @@ pub fn heading(title: &str) -> String {
     format!("  MaaAshArmsUpdater {}  ·  {title}", crate::VERSION)
 }
 
+/// 子菜单、确认页和结果页共用带构建版本的页眉。
+pub fn page(title: &str) {
+    println!("\n{}\n", heading(title));
+}
+
 /// 复用启动失败页的按键判断，管道和脚本无需输入额外字符。
 pub fn wait_for_key(action: &str) {
     if !interactive() {
@@ -202,7 +207,7 @@ pub fn wait_for_key(action: &str) {
 /// 将结果单独留在屏幕上，用户确认后再返回菜单。
 pub fn result_page(title: &str, body: impl FnOnce()) {
     clear_screen();
-    println!("\n{}\n", heading(title));
+    page(title);
     body();
     wait_for_key("返回");
     clear_screen();
@@ -299,51 +304,99 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
     Ok(())
 }
 
-/// 输入或主动查询时按镜像最新版本查有效期，主菜单复用结果。
-fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
+/// 主菜单和输入页根据当前会话使用相同的操作名称。
+fn cdk_action(session: &Session) -> &'static str {
+    if session.key.is_empty() {
+        "配置 CDK"
+    } else {
+        "更换 CDK"
+    }
+}
+
+/// 输入页、验证结果和主菜单共用状态行，永远不包含凭据内容。
+fn cdk_details(p: &Project, session: &Session, next: &str) -> String {
+    let (status, until) = session.cdk_info();
+    let storage = match session.storage {
+        _ if session.key.is_empty() => "—",
+        CdkStorage::Temporary => "仅本次使用（环境变量）",
+        CdkStorage::Entered => "本次输入未保存（原记录不变）",
+        #[cfg(windows)]
+        CdkStorage::Saved => "已加密保存（当前用户）",
+    };
+    format!(
+        "  MirrorChyan 状态    {}{next}  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}",
+        p.mirror_status()
+    )
+}
+
+/// 新输入在独立会话中验证，只有实际更换凭据才需要丢弃原下载链接。
+fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
     if !p.mirror_enabled {
         return Err(Error::new(4, p.mirror_status()));
     }
-    if enter {
-        println!("回车后按 MirrorChyan 最新版本查询 CDK 状态。");
+    let mut candidate = if enter {
+        page(cdk_action(session));
+        println!("{}\n", cdk_details(p, session, "\n"));
+        println!("  回车后按 MirrorChyan 最新版本查询 CDK 状态。");
         #[cfg(windows)]
-        println!("验证成功后自动加密保存到本机，按 X 可清除。");
-        match read_key() {
-            Ok(key) => {
-                session.key = key;
-                session.storage = CdkStorage::Entered;
-            }
-            Err(e) => {
-                result_page("输入 CDK", || eprintln!("{e}，CDK 保持不变。"));
-                return Ok(());
-            }
-        }
+        println!("  验证通过后自动加密保存，验证失败保留原凭据。");
+        println!("\n  支持粘贴，按 ← / → 移动光标，按退格或 Delete 删除。");
+        let key = match read_key() {
+            Ok(key) => key,
+            Err(e) if e.code == 130 => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        Some(Session {
+            key,
+            storage: CdkStorage::Entered,
+            settings: session.settings.clone(),
+            ..Default::default()
+        })
     } else {
         if session.key.is_empty() {
             result_page("查询 CDK", || {
-                println!("请先提供本次使用的 CDK。按 5 配置 CDK。")
+                println!("  请先提供本次使用的 CDK。按 5 配置 CDK。")
             });
-            return Ok(());
+            return Ok(false);
         }
+        page("查询 CDK");
+        println!("{}\n", cdk_details(p, session, "\n"));
         Mode::default().confirm("按 MirrorChyan 最新版本查询 CDK 状态，继续吗")?;
-    }
-    println!("正在查询 CDK 状态...");
-    let settings = &session.settings;
+        page("查询 CDK");
+        None
+    };
+    let target = candidate.as_mut().unwrap_or(session);
+    println!("  正在查询 CDK 状态...");
+    let settings = &target.settings;
     let result =
-        Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &session.key));
-    clear_screen();
-    match result {
-        Ok(until) => {
-            session.authorization_failed =
-                until.is_some_and(|time| time > 0 && time <= chrono::Utc::now().timestamp());
-            session.checked_cdk(p, until)
-        }
+        Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &target.key));
+    let save_error = match result {
+        Ok(until) => target.checked_cdk(p, until).err(),
         Err(e) => {
-            session.authorization_failed = true;
-            session.cdk = CdkStatus::Failed(e.message)
+            target.authorization_failed = true;
+            target.cdk = CdkStatus::Failed(e.message);
+            None
         }
+    };
+    result_page("CDK 验证结果", || {
+        println!("{}", cdk_details(p, target, "\n"));
+        if enter {
+            println!("\n  已接收 CDK（{} 个字符）", target.key.chars().count());
+        }
+        if let Some(e) = save_error {
+            eprintln!("  保存失败，新 CDK 仅本次使用，按 C 重试。{e}");
+        } else if enter && target.authorization_failed {
+            println!("  本次输入未生效，返回后保持原有 CDK 状态。");
+        }
+    });
+    if let Some(new) = candidate
+        && !new.authorization_failed
+    {
+        let changed = session.key != new.key;
+        *session = new;
+        return Ok(changed);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// 先清空当前会话，磁盘删除失败时明确提示，避免误认为已彻底清除。
@@ -351,6 +404,7 @@ fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
     session.key = Default::default();
     session.cdk = CdkStatus::Unchecked;
     session.storage = CdkStorage::Temporary;
+    session.authorization_failed = false;
     #[cfg(windows)]
     install::credentials::clear(&p.root).map_err(|e| {
         Error::new(
@@ -400,11 +454,11 @@ fn cdk_autosave() {
         ..Session::default()
     };
     let until = Some(chrono::Utc::now().timestamp() + 3600);
-    session.checked_cdk(&p, until);
+    session.checked_cdk(&p, until).unwrap();
     assert!(credentials::load(&p.root).unwrap().is_none());
     session.key = String::from("private-first").into();
     session.storage = CdkStorage::Entered;
-    session.checked_cdk(&p, until);
+    session.checked_cdk(&p, until).unwrap();
     assert!(matches!(session.storage, CdkStorage::Saved));
     assert_eq!(session.cdk_info().0, "有效");
     assert_eq!(
@@ -413,14 +467,16 @@ fn cdk_autosave() {
     );
     let file = p.root.join(".maa-updater/credentials.dat");
     let original = std::fs::read(&file).unwrap();
-    session.checked_cdk(&p, until);
+    session.checked_cdk(&p, until).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), original);
     session.key = String::from("private-second").into();
     session.storage = CdkStorage::Entered;
-    session.checked_cdk(&p, Some(1));
+    session.checked_cdk(&p, Some(1)).unwrap();
+    assert!(session.authorization_failed);
     assert!(matches!(session.storage, CdkStorage::Entered));
     assert_eq!(std::fs::read(&file).unwrap(), original);
-    session.checked_cdk(&p, until);
+    session.checked_cdk(&p, until).unwrap();
+    assert!(!session.authorization_failed);
     assert!(matches!(session.storage, CdkStorage::Saved));
     assert_eq!(
         credentials::load(&p.root).unwrap().unwrap().as_str(),
@@ -779,19 +835,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             Some("") => "直连",
             Some(_) => "手动指定",
         };
-        let (status, until) = session.cdk_info();
-        let cdk_action = if session.key.is_empty() {
-            "配置 CDK"
-        } else {
-            "更换 CDK"
-        };
-        let storage = match session.storage {
-            _ if session.key.is_empty() => "—",
-            CdkStorage::Temporary => "仅本次使用（环境变量）",
-            CdkStorage::Entered => "本次输入未保存（原记录不变）",
-            #[cfg(windows)]
-            CdkStorage::Saved => "已加密保存（当前用户）",
-        };
+        let cdk_action = cdk_action(&session);
         // 小窗口里合并短行，给回车留一行，避免旧版控制台把菜单顶部推入历史。
         let compact = interactive()
             && console::Term::stdout()
@@ -801,7 +845,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         clear_screen();
         println!(
             "{gap}{}{gap}\n  项目名称    {}{next}  当前版本    {}\n  最新版本    {}\n  客户端      {} · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
-             {gap}  MirrorChyan 状态    {}{next}  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
+             {gap}{}\n\
              {gap}  [U] 执行更新    [1] 更新摘要    [2] 指定版本    [3] 回滚版本\n\
              {gap}  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}{next}  [5] {cdk_action}\n  [6] 更新频道      {}{next}  [7] 下载线程      {}（仅 GitHub）\n\
              {gap}  [8] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
@@ -812,7 +856,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             latest.status(&p.current_version)?,
             p.client_ui().unwrap_or("未知"),
             directory(&p),
-            p.mirror_status(),
+            cdk_details(&p, &session, next),
             channel(s.channel),
             s.threads,
         );
@@ -824,6 +868,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             return Ok(());
         }
         clear_screen();
+        let mut cdk_changed = false;
         let result = match choice.as_str() {
             "1" | "u" => {
                 if latest.failed() {
@@ -853,8 +898,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             }
             "2" => update(&p, &mut session, None),
             "3" => rollback_menu(&p),
-            "5" => cdk(&p, &mut session, true),
-            "c" => cdk(&p, &mut session, false),
+            "5" | "c" => cdk(&p, &mut session, choice == "5").map(|changed| cdk_changed = changed),
             "x" => clear_cdk(&p, &mut session),
             "8" => {
                 println!("\n{}\n", heading("项目信息"));
@@ -874,7 +918,8 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         let next = crate::load_project(&p.root)?;
         let s = &session.settings;
         if session.startup_link_failed
-            || matches!(choice.as_str(), "5" | "x")
+            || cdk_changed
+            || choice == "x"
             || next != p
             || previous != (s.source, s.channel)
         {

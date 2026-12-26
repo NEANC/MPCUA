@@ -367,6 +367,35 @@ fn cdk_menu() {
     assert!(!text.contains("正在查询") && !text.contains("private"));
 }
 
+/// CDK 页显示当前状态，无法读取候选时不更换会话或重复检查版本。
+#[test]
+fn cdk_input_page_preserves_current_session() {
+    for (key, title, status) in [
+        ("", "配置 CDK", "未设置"),
+        ("private-current", "更换 CDK", "已设置（未验证）"),
+    ] {
+        let dir = menu_fixture();
+        let (text, error) = run_menu(&dir, b"5\n0\n", key);
+        let page = format!("MaaAshArmsUpdater {}  ·  {title}", env!("UPDATER_VERSION"));
+        let (_, after) = text.split_once(&page).expect("缺少 CDK 输入页标题");
+        let (entry, home) = after.split_once("·  灰烬战线小助手更新器").unwrap();
+        for label in [
+            "MirrorChyan 状态",
+            "CDK 状态",
+            status,
+            "CDK 有效期",
+            "CDK 存储",
+        ] {
+            assert!(entry.contains(label) && home.contains(label), "{label}");
+        }
+        assert!(entry.contains("Delete") && entry.contains("回车"));
+        assert!(home.contains(&format!("[5] {title}")));
+        assert!(error.contains("请在交互终端输入 CDK"));
+        assert_eq!(text.matches("正在检查更新").count(), 1);
+        assert!(!dir.path().join(".maa-updater").exists());
+    }
+}
+
 /// 凭据损坏不能禁用菜单或泄漏内容，只有明确清除才删除文件。
 #[test]
 #[cfg(windows)]

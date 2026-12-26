@@ -121,19 +121,16 @@ pub fn checked(
 
 impl Session {
     /// 只保存用户在菜单中输入并验证成功的值，失败后仍可在本次会话使用。
-    pub fn checked_cdk(&mut self, project: &Project, until: Option<i64>) {
+    pub fn checked_cdk(&mut self, project: &Project, until: Option<i64>) -> Result<()> {
         self.cdk = CdkStatus::Checked(until);
+        self.authorization_failed =
+            until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp());
         #[cfg(windows)]
-        if matches!(self.storage, CdkStorage::Entered)
-            && !until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp())
-        {
-            match install::credentials::save(project, &self.key) {
-                Ok(()) => self.storage = CdkStorage::Saved,
-                Err(e) => menu::result_page("CDK 未保存", || {
-                    eprintln!("本次 CDK 未保存，按 C 重新查询后可重试。{e}")
-                }),
-            }
+        if matches!(self.storage, CdkStorage::Entered) && !self.authorization_failed {
+            install::credentials::save(project, &self.key)?;
+            self.storage = CdkStorage::Saved;
         }
+        Ok(())
     }
 
     /// 每次显示时重新判断时间，查询失败后不再展示旧 CDK 的有效期。
@@ -181,7 +178,9 @@ impl Session {
             print_warnings(&warnings)
         }
         if r.source == Source::Mirrorchyan {
-            self.checked_cdk(p, r.expires);
+            if let Err(e) = self.checked_cdk(p, r.expires) {
+                eprintln!("本次 CDK 未保存，按 C 重新查询后可重试。{e}");
+            }
             if !mode.machine {
                 println!("CDK 有效期    {}", cdk_expiry(r.expires).1)
             }

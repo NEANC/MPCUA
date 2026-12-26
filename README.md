@@ -64,7 +64,11 @@
 
 主菜单在没有 CDK 时匿名查询；存在 CDK 时，启动检查会以客户端当前版本查询 MirrorChyan，并在有新版时复用响应中的下载链接。命令行 `check` 始终使用空 CDK。自动模式下，携带 CDK 的启动查询失败后会匿名重查；匿名查询也失败时回退到 [GitHub Releases](https://github.com/melancholyFishAndWater/MaaAshArms/releases)。下载链接缺失或授权失败时，自动模式按同一目标版本回退 GitHub 全量包。校验失败立即停止。
 
-按 `5` 输入 CDK 时每个字符显示为 `*`，回车后显示接收的字符数并自动查询状态和有效期，留空回车取消。返回主菜单不会重复查询。错误码见 [MirrorChyan 文档](https://github.com/MirrorChyan/docs/blob/main/ErrorCode.md)。
+“MirrorChyan 状态”显示“可用”表示本地 `interface.json` 声明了 `mirrorchyan_rid: "MaaAshArms"` 和 `mirrorchyan_multiplatform: true`。这项判断只读取项目配置。网络请求结果请看“最新版本”和检查提示，凭据是否有效请看“CDK 状态”。
+
+按 `5` 输入或粘贴 CDK，输入内容以星号显示。左右方向键移动光标，退格键删除前一个字符，`Delete` 删除光标处的字符，在末尾也能删除最后一个字符。按 `Esc` 或留空回车取消。
+
+回车后自动查询并单独显示本次输入的字符数、CDK 状态、有效期和保存结果。按任意键返回。新 CDK 无效、已过期或查询失败时，主菜单仍使用原凭据、有效期和已取得的下载链接。首次配置失败则保持“未设置”。错误码见 [MirrorChyan 文档](https://github.com/MirrorChyan/docs/blob/main/ErrorCode.md)。
 
 输入后自动查询、按 `C` 手动查询和 `cdk check` 都先用空 CDK 向 MirrorChyan 获取最新版本，再把该版本原样作为 `current_version`，携带 CDK 查询同一频道和平台。第一步失败就停止，不发送 CDK。第二步未返回 `cdk_expired_time` 时显示“未知”，不会为获取有效期而重试下载授权。
 
@@ -72,7 +76,7 @@
 
 ### CDK 保存与清除
 
-菜单输入的 CDK 查询成功且未显示过期后，会**自动加密保存**到 `.maa-updater/credentials.dat`。主菜单的“CDK 存储”显示保存结果。查询或写入失败会保留原文件，可按 `C` 重新验证。下次打开菜单会读取本机凭据，并在启动检查时携带它查询 MirrorChyan；若有新版，该次查询可能申请下载链接并扣减额度。按 `C` 可查看有效期。更新、回滚和重置常用设置均不会替换凭据。
+菜单输入的 CDK 查询成功且未显示过期后，会**自动加密保存**到 `.maa-updater/credentials.dat`。主菜单的“CDK 存储”显示保存结果。若验证通过但写入失败，新 CDK 仅本次运行有效，原文件保留，可按 `C` 重新查询并重试保存。下次打开菜单会读取本机凭据，并在启动检查时携带它查询 MirrorChyan。有新版时可能申请下载链接并扣减额度。按 `C` 可查看有效期。更新、回滚和重置常用设置均不会替换凭据。
 
 按 `X` 清除当前 CDK 和本机凭据文件，保留设置和回滚备份。停用临时更新器时可先按 `X` 再删除 EXE。不要分享凭据文件。换电脑或 Windows 账户后若无法读取，请按 `5` 重新输入。
 
