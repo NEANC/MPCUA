@@ -14,20 +14,100 @@ use updater_core::{
 };
 use zeroize::Zeroizing;
 
+/// 按字符位置编辑，避免把控制键或半个多字节字符传给镜像。
+fn edit_key(value: &mut Vec<char>, cursor: &mut usize, key: console::Key) {
+    use console::Key::*;
+    match key {
+        Home => *cursor = 0,
+        End => *cursor = value.len(),
+        ArrowLeft => *cursor = cursor.saturating_sub(1),
+        ArrowRight => *cursor = (*cursor + 1).min(value.len()),
+        Del if *cursor < value.len() => {
+            value.remove(*cursor);
+        }
+        Del | Backspace | Char('\x08' | '\x7f') if *cursor > 0 => {
+            *cursor -= 1;
+            value.remove(*cursor);
+        }
+        Char(ch) if !ch.is_control() => {
+            value.insert(*cursor, ch);
+            *cursor += 1;
+        }
+        _ => (),
+    }
+}
+
+/// 退格向前删除，Delete 在中间向后删除，末尾也能撤销刚输入的字符。
+#[test]
+fn edit_masked_cdk() {
+    use console::Key::*;
+    let mut value = Vec::new();
+    let mut cursor = 0;
+    for key in [
+        Backspace,
+        Del,
+        Char('a'),
+        Char('乙'),
+        Char('c'),
+        ArrowLeft,
+        Del,
+        Home,
+        ArrowRight,
+        Char('b'),
+        End,
+        Del,
+        Char('x'),
+        Char('\x7f'),
+    ] {
+        edit_key(&mut value, &mut cursor, key);
+    }
+    assert_eq!(value, ['a', 'b']);
+    assert_eq!(cursor, 2);
+    edit_key(&mut value, &mut cursor, Backspace);
+    assert_eq!(value, ['a']);
+    assert_eq!(cursor, 1);
+}
+
+/// 逐键读取且不回显原文，长凭据只显示当前行可容纳的星号。
+fn read_masked() -> io::Result<Zeroizing<String>> {
+    let term = console::Term::stdout();
+    let mut value = Zeroizing::new(Vec::with_capacity(64));
+    let mut cursor = 0;
+    let prompt = "  请输入 CDK > ";
+    let mut out = io::stdout().lock();
+    write!(out, "{prompt}")?;
+    loop {
+        out.flush()?;
+        match term.read_key()? {
+            console::Key::Enter => break,
+            console::Key::Escape | console::Key::CtrlC => {
+                value.clear();
+                break;
+            }
+            key => edit_key(&mut value, &mut cursor, key),
+        }
+        let limit =
+            usize::from(term.size().1).saturating_sub(console::measure_text_width(prompt) + 2);
+        let stars = value.len().min(limit);
+        let back = stars - cursor.min(stars) + 1;
+        write!(
+            out,
+            "\r{prompt}{} {}",
+            "*".repeat(stars),
+            "\x08".repeat(back)
+        )?;
+    }
+    writeln!(out)?;
+    Ok(Zeroizing::new(value.iter().collect()))
+}
+
 /// 用星号反馈输入进度，确认时只显示去除首尾空白后的字符数。
 pub fn read_key() -> Result<Zeroizing<String>> {
     Mode::default()
         .authorize()
         .map_err(|_| Error::new(11, "请在交互终端输入 CDK"))?;
-    let config = rpassword::ConfigBuilder::new()
-        // 通过 Rust 的 Unicode 终端输出提示和星号，避免 CONOUT$ 按本地代码页解码 UTF-8。
-        .output_writer(io::stdout())
-        .password_feedback_mask('*')
-        .build();
-    let key = Zeroizing::new(
-        rpassword::prompt_password_with_config("请输入 CDK（回车确认，留空取消） > ", config)
-            .map_err(|_| Error::new(11, "无法隐藏输入"))?,
-    );
+    println!("  回车确认，留空回车或按 Esc 取消。");
+    let key = read_masked().map_err(|_| Error::new(11, "无法读取 CDK"))?;
     let key = key.trim();
     if key.is_empty() {
         return Err(Error::new(130, "已取消输入"));
