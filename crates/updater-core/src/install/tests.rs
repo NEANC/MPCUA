@@ -202,37 +202,33 @@ fn settings_only_lock_state() {
     assert_eq!(fs::read(file).unwrap(), b"pending");
 }
 
-/// 验证实际 DPAPI 往返、重复保存随机性、损坏拒绝和项目锁。
+/// 真实凭据管理器只操作临时项目的独立记录，验证跨目录隔离、替换和清除。
 #[test]
 #[cfg(windows)]
 fn protected_cdk() {
     let dir = fixture();
+    let other = fixture();
     let p = Project::load(dir.path()).unwrap();
-    let file = p.root.join(".maa-updater/credentials.dat");
+    let second = Project::load(other.path()).unwrap();
     let key = "private-dummy-cdk-for-local-tests";
-    assert!(credentials::load(&p.root).unwrap().is_none());
-    credentials::clear(&p.root).unwrap();
-    assert!(!p.root.join(".maa-updater").exists());
+    assert!(credentials::load(&p).unwrap().is_none());
+    credentials::clear(&p).unwrap();
     credentials::save(&p, key).unwrap();
-    let original = fs::read(&file).unwrap();
-    assert!(!original.windows(key.len()).any(|s| s == key.as_bytes()));
-    assert_eq!(credentials::load(&p.root).unwrap().unwrap().as_str(), key);
-    credentials::save(&p, key).unwrap();
-    let mut bytes = fs::read(&file).unwrap();
-    assert_ne!(
-        &original[..credentials::HEADER_LEN],
-        &bytes[..credentials::HEADER_LEN]
-    );
-    let store = Store::open(&p.root).unwrap();
-    assert!(credentials::save(&p, "private-other").is_err());
-    assert!(credentials::clear(&p.root).is_err());
-    assert_eq!(fs::read(&file).unwrap(), bytes);
-    drop(store);
-    bytes[credentials::HEADER_LEN - 1] ^= 1;
-    fs::write(&file, bytes).unwrap();
-    assert!(credentials::load(&p.root).is_err());
-    credentials::clear(&p.root).unwrap();
-    assert!(!file.exists());
+    let loaded = credentials::load(&p);
+    let isolated = credentials::load(&second);
+    let invalid = credentials::save(&p, &"X".repeat(3000));
+    let unchanged = credentials::load(&p);
+    let replaced = credentials::save(&p, "private-other");
+    let newer = credentials::load(&p);
+    credentials::clear(&p).unwrap();
+    assert!(credentials::load(&p).unwrap().is_none());
+    assert_eq!(loaded.unwrap().unwrap().as_str(), key);
+    assert!(isolated.unwrap().is_none());
+    assert!(invalid.is_err());
+    assert_eq!(unchanged.unwrap().unwrap().as_str(), key);
+    replaced.unwrap();
+    assert_eq!(newer.unwrap().unwrap().as_str(), "private-other");
+    assert!(!p.root.join(STATE).exists());
 }
 
 /// 缺省频道仍为正式版，恢复项目配置不改写更新器设置。

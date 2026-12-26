@@ -95,20 +95,13 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 /// 在目标同目录同步内容，再一次重命名提交，失败时保留原文件。
-fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     regular(path)?;
     let mut file = NamedTempFile::new_in(path.parent().unwrap()).map_err(disk)?;
-    write(file.as_file_mut())?;
+    serde_json::to_writer(&mut file, value).map_err(|_| Error::new(8, "无法写入更新记录"))?;
     file.as_file().sync_all().map_err(disk)?;
     file.persist(path).map_err(|e| disk(e.error))?;
     Ok(())
-}
-
-/// 将更新记录或菜单设置序列化为 JSON。
-fn save(path: &Path, value: &impl Serialize) -> Result<()> {
-    write_atomic(path, |file| {
-        serde_json::to_writer(file, value).map_err(|_| Error::new(8, "无法写入事务记录"))
-    })
 }
 
 /// 只读加载本项目的菜单设置，不存在时不创建状态目录。
