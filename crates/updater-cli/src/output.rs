@@ -4,10 +4,50 @@ use updater_core::{
     provider::{Release, Source},
 };
 
+/// 按包大小选择合适的二进制单位。
+pub fn download_size(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "大小未知".into(),
+        Some(n) if n < 1024 => format!("{n} B"),
+        Some(n) if n < 1048576 => format!("{:.2} KiB", n as f64 / 1024.),
+        Some(n) => format!("{:.2} MiB", n as f64 / 1048576.),
+    }
+}
+
+/// 小型发行包不能显示为零，缺少文件大小时不估算。
+#[test]
+fn download_size_labels() {
+    assert_eq!(download_size(None), "大小未知");
+    assert_eq!(download_size(Some(512)), "512 B");
+    assert_eq!(download_size(Some(48_756)), "47.61 KiB");
+    assert_eq!(download_size(Some(107_292_254)), "102.32 MiB");
+}
+
+/// 截取发布说明的预览内容，完整日志仍然保留。
+fn short_notes(notes: &str) -> String {
+    notes
+        .lines()
+        .map(str::trim)
+        .take_while(|line| *line != "---")
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 摘要应包含实际更新条目，空行和 Markdown 标题不占名额。
+#[test]
+fn summary_lines() {
+    let notes = "## v1\n\n### 新功能\n\n- 新增任务\n\n### 修复\n\n- 修复启动\n---\n[下载](link)";
+    assert_eq!(short_notes(notes), "- 新增任务\n- 修复启动");
+    assert_eq!(short_notes("仅有一段说明"), "仅有一段说明");
+    assert_eq!(short_notes("1\n2\n3\n4\n5\n6\n7").lines().count(), 6);
+}
+
 /// 显示目标版本、下载信息和短更新日志。
 pub fn preview(p: &Project, r: &Release) {
     println!(
-        "\n  当前版本    {}\n  目标版本    {}\n  更新来源    {}",
+        "  当前版本    {}\n  目标版本    {}\n  版本来源    {}",
         p.current_version,
         r.tag,
         source(r.source)
@@ -16,9 +56,7 @@ pub fn preview(p: &Project, r: &Release) {
         println!(
             "  {}    {}    {}",
             a.name,
-            a.size
-                .map(|n| format!("{:.2} MB", n as f64 / 1048576.))
-                .unwrap_or_else(|| "大小未知".into()),
+            download_size(a.size),
             if a.sha256.is_some() {
                 "SHA-256"
             } else {
@@ -29,11 +67,9 @@ pub fn preview(p: &Project, r: &Release) {
     if r.source == Source::Github && r.assets.is_empty() {
         println!("  未找到 Windows x64 CLI 完整包")
     }
-    if !r.notes.is_empty() {
-        println!(
-            "\n更新日志\n{}",
-            r.notes.lines().take(6).collect::<Vec<_>>().join("\n")
-        )
+    let summary = short_notes(&r.notes);
+    if !summary.is_empty() {
+        println!("\n  更新日志\n{summary}\n")
     }
 }
 
@@ -80,26 +116,40 @@ pub fn source(s: Source) -> &'static str {
     }
 }
 
-/// 转换秒时间戳为本地时间和剩余完整天数。
-pub fn expiry(until: Option<i64>) -> String {
+/// 同一时刻计算 CDK 状态和剩余天数，缺少有效时间戳时不推断有效性。
+pub fn cdk_expiry(until: Option<i64>) -> (&'static str, String) {
     let Some(time) = until
         .filter(|t| *t > 0)
         .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0))
     else {
-        return "未知".into();
+        return ("已查询（有效期未知）", "未知".into());
     };
     let left = time - Utc::now();
-    let state = if left.num_seconds() <= 0 {
-        "已过期".to_owned()
+    let (status, remaining) = if left <= chrono::Duration::zero() {
+        ("已过期", "已过期".to_owned())
     } else if left.num_days() == 0 {
-        "不足 1 天".to_owned()
+        ("有效", "不足 1 天".to_owned())
     } else {
-        format!("剩余 {} 天", left.num_days())
+        ("有效", format!("剩余 {} 天", left.num_days()))
     };
-    format!(
-        "{}（{state}）",
-        time.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S")
+    let local = time.with_timezone(&Local);
+    (
+        status,
+        format!("{}（{remaining}）", local.format("%Y-%m-%d %H:%M:%S")),
     )
+}
+
+/// 已查询但未返回有效期时，不误报有效或沿用上一次查询的时间。
+#[test]
+fn cdk_states() {
+    let now = Utc::now().timestamp();
+    let (status, until) = cdk_expiry(Some(now + 3600));
+    assert_eq!(status, "有效");
+    assert!(until.contains("不足 1 天"));
+    assert_eq!(cdk_expiry(Some(now)).0, "已过期");
+    for value in [None, Some(0), Some(-1), Some(i64::MAX)] {
+        assert_eq!(cdk_expiry(value), ("已查询（有效期未知）", "未知".into()));
+    }
 }
 
 /// 回退时保留上游错误供排查。

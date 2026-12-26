@@ -24,10 +24,10 @@ pub struct Args {
 
 #[derive(clap::Args)]
 pub struct Network {
-    /// 代理 URL，不接受凭据
+    /// GitHub 查询和下载代理，不接受凭据
     #[arg(long, conflicts_with = "no_proxy")]
     proxy: Option<String>,
-    /// 忽略环境代理并直连
+    /// GitHub 忽略环境代理并直连
     #[arg(long)]
     no_proxy: bool,
 }

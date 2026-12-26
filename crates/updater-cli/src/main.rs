@@ -3,6 +3,8 @@ mod args;
 use actions::{Mode, Session, checked};
 mod menu;
 mod output;
+#[cfg(windows)]
+mod startup_key;
 use args::{Args, Cdk, Command};
 use clap::Parser;
 use output::*;
@@ -14,15 +16,20 @@ use updater_core::{
     rollback, version,
 };
 
+use zeroize::Zeroizing;
+
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// 提取一次环境凭据。只在 main 起始处、创建线程和子进程之前调用。
-fn take_key() -> String {
-    let mut key = String::new();
+fn take_key() -> Zeroizing<String> {
+    let mut key = Zeroizing::new(String::new());
     for name in [
         "MAA_UPDATER_MIRRORCHYAN_CDK",
         "M9A_UPDATE_ASSISTANT_MIRRORCHYAN_CDK",
     ] {
         if key.is_empty() {
-            key = env::var(name).unwrap_or_default().trim().to_owned()
+            let value = Zeroizing::new(env::var(name).unwrap_or_default());
+            key.push_str(value.trim());
         }
         // SAFETY: Windows 允许修改进程环境，此处也尚未启动任何工作线程。
         unsafe { env::remove_var(name) }
@@ -31,7 +38,7 @@ fn take_key() -> String {
 }
 
 /// 依据程序位置解析项目，路径参数优先。
-fn run(args: Args, mut key: String) -> Result<u8> {
+fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
     let root = match args.project {
         Some(path) => path,
         None => env::current_exe()
@@ -45,7 +52,11 @@ fn run(args: Args, mut key: String) -> Result<u8> {
         return Err(Error::new(2, "--json 需要配合子命令"));
     }
     if install::recover(&root)? && !machine {
-        eprintln!("已处理上次中断的安装事务");
+        if args.command.is_none() {
+            menu::result_page("恢复完成", || eprintln!("已处理上次中断的安装事务。"));
+        } else {
+            eprintln!("已处理上次中断的安装事务");
+        }
     }
     let p = Project::load(&root)?;
     match args.command {
@@ -76,7 +87,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
         Some(Command::Rollback {
             restore_config,
             yes,
-        }) => actions::restore(&p, restore_config, Mode { machine, yes })?,
+        }) => actions::restore(&p, restore_config, Mode::command(machine, yes))?,
         Some(Command::Update {
             query,
             tag,
@@ -84,7 +95,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
             threads,
             yes,
         }) => {
-            let mode = Mode { machine, yes };
+            let mode = Mode::command(machine, yes);
             let mut s = query.settings()?;
             if tag.is_some() || asset.is_some() {
                 if s.source == Source::Mirrorchyan {
@@ -121,7 +132,7 @@ fn run(args: Args, mut key: String) -> Result<u8> {
             Session {
                 settings: s,
                 key,
-                expires: None,
+                ..Default::default()
             }
             .install(&p, &provider, release, mode, asset.as_deref(), warnings)?;
         }
@@ -138,12 +149,12 @@ fn run(args: Args, mut key: String) -> Result<u8> {
         }
         Some(Command::Cdk(Cdk::Check { net, yes })) => {
             let provider = Provider::new(&net.settings()?)?;
-            Mode { machine, yes }.confirm("查询可能消耗一次当日下载额度，继续吗")?;
+            Mode::command(machine, yes).confirm("查询可能消耗一次当日下载额度，继续吗")?;
             if key.is_empty() && !machine && !yes {
                 key = menu::read_key()?
             }
             let until = provider.check_cdk(&p, Channel::Stable, &key)?;
-            let detail = expiry(until);
+            let (status, detail) = cdk_expiry(until);
             if until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp()) {
                 return Err(Error::new(11, detail));
             }
@@ -153,11 +164,28 @@ fn run(args: Args, mut key: String) -> Result<u8> {
                     json!({"status":"ok","expires":until,"description":detail,"error":null})
                 )
             } else {
-                println!("CDK 有效期    {detail}")
+                println!("CDK 状态      {status}\nCDK 有效期    {detail}")
             }
         }
     }
     Ok(0)
+}
+
+/// 双击启动失败时等一次按键，脚本和重定向输入不等待。
+fn startup_error(error: &Error) {
+    eprintln!("\n{}\n\n错误：{error}", menu::heading("启动失败"));
+    if error.code == 3 {
+        eprintln!(
+            "\n解决方案：\n\
+             请使用 --project 命令指定项目目录。\n\n\
+             或将更新器放入 项目安装目录。\n\
+             确认以下三个文件在同一文件夹内，然后重新双击更新器。\n\n\
+             MaaPiCli.exe（M9A 项目使用 M9A.exe）\n\
+             interface.json\n\
+             MaaUpdater.exe"
+        );
+    }
+    menu::wait_for_key("退出");
 }
 
 /// 参数错误只输出本地提示，避免回显误传的密钥。
@@ -200,6 +228,8 @@ fn main() -> ExitCode {
         Err(e) => {
             if machine {
                 println!("{}", json!({"status":"error","error":e}))
+            } else if env::args_os().len() == 1 {
+                startup_error(&e);
             } else {
                 eprintln!("错误 · {e}")
             };

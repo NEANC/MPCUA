@@ -7,21 +7,61 @@ use updater_core::{
     provider::{Provider, Release, Settings, Source},
     rollback, version,
 };
+use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub struct Session {
     pub settings: Settings,
-    pub key: String,
-    pub expires: Option<i64>,
+    pub key: Zeroizing<String>,
+    pub storage: CdkStorage,
+    pub cdk: CdkStatus,
+    pub authorization_failed: bool,
+    pub startup_link_failed: bool,
+}
+
+#[derive(Default)]
+pub enum CdkStorage {
+    #[default]
+    Temporary,
+    Entered,
+    #[cfg(windows)]
+    Saved,
+}
+
+#[derive(Default)]
+pub enum CdkStatus {
+    #[default]
+    Unchecked,
+    Checked(Option<i64>),
+    Failed(String),
 }
 
 #[derive(Default, Clone, Copy)]
 pub struct Mode {
-    pub machine: bool,
-    pub yes: bool,
+    machine: bool,
+    yes: bool,
+    command: bool,
 }
 
 impl Mode {
+    /// 一次性子命令保留调用终端的输出，只有菜单切换页面时清屏。
+    pub fn command(machine: bool, yes: bool) -> Self {
+        Self {
+            machine,
+            yes,
+            command: true,
+        }
+    }
+
+    /// 让选包和最终确认使用同一种交互方式。
+    fn prompt(self, question: &str) -> Result<String> {
+        if self.command {
+            menu::ask(question)
+        } else {
+            menu::submenu(question)
+        }
+    }
+
     /// 拒绝用重定向输入代替脚本的显式授权。
     pub fn authorize(self) -> Result<()> {
         if !self.yes && (self.machine || !io::stdin().is_terminal() || !io::stdout().is_terminal())
@@ -35,10 +75,17 @@ impl Mode {
     /// 未传 --yes 时，只有真实终端才能确认。
     pub fn confirm(self, question: &str) -> Result<()> {
         self.authorize()?;
-        if self.yes {
+        if self.yes
+            || matches!(
+                self.prompt(&format!("{question}？[y/N]"))?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "y" | "yes"
+            )
+        {
             Ok(())
         } else {
-            menu::confirm(question)
+            Err(Error::new(130, "操作已取消"))
         }
     }
 }
@@ -73,7 +120,34 @@ pub fn checked(
 }
 
 impl Session {
-    /// 先确认是否申请付费链接，再确认实际来源和安装目录。
+    /// 只保存用户在菜单中输入并验证成功的值，失败后仍可在本次会话使用。
+    pub fn checked_cdk(&mut self, project: &Project, until: Option<i64>) -> Result<()> {
+        self.cdk = CdkStatus::Checked(until);
+        self.authorization_failed =
+            until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp());
+        #[cfg(windows)]
+        if matches!(self.storage, CdkStorage::Entered) && !self.authorization_failed {
+            install::credentials::save(project, &self.key)?;
+            self.storage = CdkStorage::Saved;
+        }
+        Ok(())
+    }
+
+    /// 每次显示时重新判断时间，查询失败后不再展示旧 CDK 的有效期。
+    pub fn cdk_info(&self) -> (&str, String) {
+        match &self.cdk {
+            _ if self.key.is_empty() => ("未设置", "—".into()),
+            #[cfg(windows)]
+            CdkStatus::Unchecked if matches!(self.storage, CdkStorage::Saved) => {
+                ("已从本机加载", "按 C 查询".into())
+            }
+            CdkStatus::Unchecked => ("已设置（未验证）", "尚未查询".into()),
+            CdkStatus::Failed(reason) => (reason, "未知".into()),
+            CdkStatus::Checked(until) => cdk_expiry(*until),
+        }
+    }
+
+    /// 解析发行包后确认实际更新，再校验并安装文件。
     pub fn install(
         &mut self,
         p: &Project,
@@ -86,23 +160,51 @@ impl Session {
         mode.authorize()?;
         p.require_entry()?;
         let s = &self.settings;
-        if r.source == Source::Mirrorchyan && !self.key.is_empty() {
+        let key = if self.authorization_failed {
+            ""
+        } else {
+            self.key.as_str()
+        };
+        if mode.command && r.source == Source::Mirrorchyan && !key.is_empty() {
             mode.confirm(&format!(
                 "向 MirrorChyan 申请 {} 的下载链接，可能消耗一次额度，继续吗",
                 r.tag
             ))?;
         }
-        let r = provider.resolve(p, r, s.source, s.channel, &self.key, &mut warnings)?;
+        let resolved = provider.resolve(p, r, s.source, s.channel, key, &mut warnings);
+        if let Some(e) = warnings
+            .iter()
+            .chain(resolved.as_ref().err())
+            .find(|e| e.code == 11)
+        {
+            self.cdk = CdkStatus::Failed(e.message.clone());
+        }
+        let r = resolved?;
+        let select_package = !mode.yes && name.is_none() && r.assets.len() > 1;
+        if !mode.command {
+            if select_package {
+                menu::page("选择发行包");
+                println!(
+                    "  目标版本    {}\n  更新来源    {}\n",
+                    r.tag,
+                    source(r.source)
+                );
+            } else {
+                menu::page("确认安装");
+            }
+        }
         if !mode.machine {
             print_warnings(&warnings)
         }
         if r.source == Source::Mirrorchyan {
-            self.expires = r.expires;
+            if let Err(e) = self.checked_cdk(p, r.expires) {
+                eprintln!("本次 CDK 未保存，按 C 重新查询后可重试。{e}");
+            }
             if !mode.machine {
-                println!("CDK 有效期    {}", expiry(self.expires))
+                println!("  CDK 有效期  {}", cdk_expiry(r.expires).1)
             }
         }
-        let chosen = if !mode.yes && name.is_none() && r.assets.len() > 1 {
+        let chosen = if select_package {
             for (i, a) in r.assets.iter().enumerate() {
                 println!(
                     "  [{}] {}    {}",
@@ -115,9 +217,17 @@ impl Session {
                     }
                 )
             }
-            let n = menu::ask("请选择发行包，0 返回")?;
+            let n = mode.prompt(if mode.command {
+                "请选择发行包，0 返回"
+            } else {
+                "\n  [0] 返回\n\n  请选择发行包"
+            })?;
             if n == "0" {
-                return Err(Error::new(130, "操作已取消"));
+                return if mode.command {
+                    Err(Error::new(130, "操作已取消"))
+                } else {
+                    Ok(())
+                };
             }
             let a = n
                 .parse::<usize>()
@@ -125,6 +235,9 @@ impl Session {
                 .and_then(|i| i.checked_sub(1))
                 .and_then(|i| r.assets.get(i))
                 .ok_or_else(|| Error::new(5, "无效的候选编号"))?;
+            if !mode.command {
+                menu::page("确认安装");
+            }
             r.select(Some(&a.name))?
         } else {
             r.select(name)?
@@ -136,34 +249,53 @@ impl Session {
                 eprintln!("警告 · 正在降级，当前配置可能不兼容旧版本。")
             }
             println!(
-                "  安装目录    {}\n  更新来源    {}\n  发行包      {}",
+                "  安装目录    {}\n  更新来源    {}\n  发行包      {}\n  更新方式    全量更新 · {}\n  保留本地配置。请先退出项目客户端。",
                 directory(p),
                 source(r.source),
-                chosen.name
+                chosen.name,
+                download_size(chosen.size)
             );
         }
         mode.confirm(&format!(
-            "确认{} {} → {}",
+            "  确认{} {} → {}",
             if downgrade { "降级" } else { "更新" },
             p.current_version,
             r.tag
         ))?;
+        if !mode.command {
+            menu::page("正在更新");
+            println!(
+                "  更新版本    {} → {}\n  发行包      {}\n",
+                p.current_version, r.tag, chosen.name
+            );
+        }
         let progress = progress(chosen.size, mode.machine);
-        install::install(p, &r.tag, chosen, r.source, s, &progress)?;
+        let signed_mirror_link = r.source == Source::Mirrorchyan && !r.assets.is_empty();
+        if let Err(e) = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress) {
+            if signed_mirror_link {
+                self.startup_link_failed = true;
+            }
+            return Err(e);
+        }
         let actual = Project::load(&p.root)?;
         if mode.machine {
             println!(
                 "{}",
                 json!({"status":"updated","project":p.project,"current_version":actual.current_version,
                 "target_version":r.tag,"backup_version":p.current_version,"downgrade":downgrade,
-                "channel":s.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
-                "expiry":r.expires.map(|t|expiry(Some(t))),"warnings":warnings,"error":null})
+                "channel":self.settings.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
+                "expiry":r.expires.map(|t|cdk_expiry(Some(t)).1),"warnings":warnings,"error":null})
             );
         } else {
-            println!(
-                "✓ 更新完成\n  当前版本    {}\n  可回滚版本  {}",
+            let versions = format!(
+                "  当前版本    {}\n  可回滚版本  {}",
                 actual.current_version, p.current_version
-            )
+            );
+            if mode.command {
+                println!("✓ 更新完成\n{versions}");
+            } else {
+                menu::result_page("更新完成", || println!("{versions}"));
+            }
         }
         Ok(())
     }
@@ -178,13 +310,26 @@ pub fn restore(p: &Project, config: bool, mode: Mode) -> Result<()> {
     } else {
         "保留当前配置"
     };
-    mode.confirm(&format!(
-        "确认在 {} 回滚 {} → {}，并{}",
-        directory(p),
-        p.current_version,
-        backup.version,
-        action
-    ))?;
+    if mode.command {
+        mode.confirm(&format!(
+            "确认在 {} 回滚 {} → {}，并{}",
+            directory(p),
+            p.current_version,
+            backup.version,
+            action
+        ))?;
+    } else {
+        menu::page("确认回滚");
+        println!(
+            "  项目目录    {}\n  当前版本    {}\n  备份版本    {}\n  配置处理    {action}\n",
+            directory(p),
+            p.current_version,
+            backup.version
+        );
+        mode.confirm("  确认回滚")?;
+        menu::page("正在回滚");
+        println!("  回滚版本    {} → {}", p.current_version, backup.version);
+    }
     rollback::restore(p, config)?;
     let actual = Project::load(&p.root)?;
     if mode.machine {
@@ -193,8 +338,12 @@ pub fn restore(p: &Project, config: bool, mode: Mode) -> Result<()> {
             json!({"status":"rolled_back","project":p.project,"current_version":actual.current_version,
             "backup_version":p.current_version,"restored_config":config,"error":null})
         )
-    } else {
+    } else if mode.command {
         println!("✓ 已恢复 {}，{}", actual.current_version, action)
+    } else {
+        menu::result_page("回滚完成", || {
+            println!("已恢复 {}，{}。", actual.current_version, action)
+        });
     }
     Ok(())
 }

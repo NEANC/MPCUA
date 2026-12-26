@@ -1,36 +1,120 @@
 use crate::{
-    actions::{self, Mode, Session},
+    actions::{self, CdkStatus, CdkStorage, Mode, Session},
     output::*,
 };
-use std::io::{self, Write};
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
+};
 use updater_core::{
     Error, Project, Result, install,
     provider::{Channel, Provider, Release, Settings, Source, validate_proxy},
-    rollback,
+    rollback, version,
 };
+use zeroize::Zeroizing;
 
-/// 只有明确同意才继续。
-pub fn confirm(question: &str) -> Result<()> {
-    if matches!(
-        ask(&format!("{question}？[y/N]"))?
-            .to_ascii_lowercase()
-            .as_str(),
-        "y" | "yes"
-    ) {
-        Ok(())
-    } else {
-        Err(Error::new(130, "操作已取消"))
+/// 按字符位置编辑，避免把控制键或半个多字节字符传给镜像。
+fn edit_key(value: &mut Vec<char>, cursor: &mut usize, key: console::Key) {
+    use console::Key::*;
+    match key {
+        Home => *cursor = 0,
+        End => *cursor = value.len(),
+        ArrowLeft => *cursor = cursor.saturating_sub(1),
+        ArrowRight => *cursor = (*cursor + 1).min(value.len()),
+        Del if *cursor < value.len() => {
+            value.remove(*cursor);
+        }
+        Del | Backspace | Char('\x08' | '\x7f') if *cursor > 0 => {
+            *cursor -= 1;
+            value.remove(*cursor);
+        }
+        Char(ch) if !ch.is_control() => {
+            value.insert(*cursor, ch);
+            *cursor += 1;
+        }
+        _ => (),
     }
 }
 
-/// 凭据必须从可关闭回显的终端读取。
-pub fn read_key() -> Result<String> {
-    let key = rpassword::prompt_password("请输入本次使用的 CDK（留空取消） > ")
-        .map_err(|_| Error::new(11, "无法隐藏输入"))?;
-    if key.trim().is_empty() {
+/// 退格向前删除，Delete 在中间向后删除，末尾也能撤销刚输入的字符。
+#[test]
+fn edit_masked_cdk() {
+    use console::Key::*;
+    let mut value = Vec::new();
+    let mut cursor = 0;
+    for key in [
+        Backspace,
+        Del,
+        Char('a'),
+        Char('乙'),
+        Char('c'),
+        ArrowLeft,
+        Del,
+        Home,
+        ArrowRight,
+        Char('b'),
+        End,
+        Del,
+        Char('x'),
+        Char('\x7f'),
+    ] {
+        edit_key(&mut value, &mut cursor, key);
+    }
+    assert_eq!(value, ['a', 'b']);
+    assert_eq!(cursor, 2);
+    edit_key(&mut value, &mut cursor, Backspace);
+    assert_eq!(value, ['a']);
+    assert_eq!(cursor, 1);
+}
+
+/// 逐键读取且不回显原文，长凭据只显示当前行可容纳的星号。
+fn read_masked() -> io::Result<Zeroizing<String>> {
+    let term = console::Term::stdout();
+    let mut value = Zeroizing::new(Vec::with_capacity(64));
+    let mut cursor = 0;
+    let prompt = "  请输入 CDK > ";
+    let mut out = io::stdout().lock();
+    write!(out, "{prompt}")?;
+    loop {
+        out.flush()?;
+        match term.read_key()? {
+            console::Key::Enter => break,
+            console::Key::Escape | console::Key::CtrlC => {
+                value.clear();
+                break;
+            }
+            key => edit_key(&mut value, &mut cursor, key),
+        }
+        // 给计数和清除上一帧尾部的两个空格留位置，长 CDK 仍能核对完整长度。
+        let count = format!("  ({})", value.len());
+        let limit = usize::from(term.size().1)
+            .saturating_sub(console::measure_text_width(prompt) + count.len() + 3);
+        let stars = value.len().min(limit);
+        let back = (value.len() - cursor).min(stars) + count.len() + 2;
+        write!(
+            out,
+            "\r{prompt}{}{count}  {}",
+            "*".repeat(stars),
+            "\x08".repeat(back)
+        )?;
+    }
+    writeln!(out)?;
+    Ok(Zeroizing::new(value.iter().collect()))
+}
+
+/// 用星号反馈输入进度，确认时只显示去除首尾空白后的字符数。
+pub fn read_key() -> Result<Zeroizing<String>> {
+    Mode::default()
+        .authorize()
+        .map_err(|_| Error::new(11, "请在交互终端输入 CDK"))?;
+    println!("  [Enter] 确认    [Esc] 返回    留空回车也可返回。");
+    let key = read_masked().map_err(|_| Error::new(11, "无法读取 CDK"))?;
+    let key = key.trim();
+    if key.is_empty() {
         return Err(Error::new(130, "已取消输入"));
     }
-    Ok(key.trim().to_owned())
+    Ok(key.to_owned().into())
 }
 
 /// 从终端读取一行，关闭输入时结束交互。
@@ -50,10 +134,125 @@ pub fn ask(prompt: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
+/// 只有交互终端可以清屏和等待单次按键。
+fn interactive() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+/// 同时擦除可见页和滚动历史，再将光标移回左上角。
+fn erase_terminal() -> io::Result<()> {
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Console::{
+        ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
+    };
+    let mut out = io::stdout().lock();
+    #[cfg(windows)]
+    let (handle, mode) = {
+        use std::os::windows::io::AsRawHandle;
+        let handle = out.as_raw_handle();
+        let mut mode = 0;
+        let vt = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        // SAFETY: 持有标准输出期间句柄有效，mode 是可写的本地变量。
+        if unsafe {
+            GetConsoleMode(handle, &mut mode) == 0 || SetConsoleMode(handle, mode | vt) == 0
+        } {
+            return console::Term::stdout().clear_screen();
+        }
+        (handle, mode)
+    };
+    let result = out
+        .write_all(b"\x1b[2J\x1b[3J\x1b[H")
+        .and_then(|_| out.flush());
+    // SAFETY: 即使写入失败也要恢复同一输出句柄原有的控制台模式。
+    #[cfg(windows)]
+    if unsafe { SetConsoleMode(handle, mode) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    result
+}
+
+/// 清屏失败时仍允许用户查看结果和继续操作。
+fn clear_screen() {
+    if interactive()
+        && let Err(e) = erase_terminal()
+    {
+        eprintln!("提示 · 无法清理终端窗口。{e}");
+    }
+}
+
+/// 启动错误和菜单结果均标出当前构建版本。
+pub fn heading(title: &str) -> String {
+    format!("  MaaUpdater {}  ·  {title}", crate::VERSION)
+}
+
+/// 仅交互窗口需要根据可见行数压缩留白。
+fn terminal_rows() -> Option<u16> {
+    if interactive() {
+        console::Term::stdout().size_checked().map(|(rows, _)| rows)
+    } else {
+        None
+    }
+}
+
+/// 子菜单、确认页和结果页共用带构建版本的页眉。
+pub fn page(title: &str) {
+    if terminal_rows().is_some_and(|rows| rows < 30) {
+        println!("{}", heading(title));
+    } else {
+        println!("\n{}\n", heading(title));
+    }
+}
+
+/// 复用启动失败页的按键判断，管道和脚本无需输入额外字符。
+pub fn wait_for_key(action: &str) {
+    if !interactive() {
+        return;
+    }
+    println!("\n按任意键{action}......");
+    #[cfg(windows)]
+    let pressed = crate::startup_key::wait();
+    #[cfg(not(windows))]
+    let pressed = console::Term::stdout().read_key();
+    if pressed.is_err() {
+        let _ = ask(&format!("无法读取按键，请按回车键{action}"));
+    }
+}
+
+/// 将结果单独留在屏幕上，用户确认后再返回菜单。
+pub fn result_page(title: &str, body: impl FnOnce()) {
+    clear_screen();
+    page(title);
+    body();
+    wait_for_key("返回");
+    clear_screen();
+}
+
+/// 信息和日志页允许任意键返回，重定向菜单沿用原有的 0 返回指令。
+fn return_from_view() -> Result<()> {
+    if interactive() {
+        wait_for_key("返回");
+    } else {
+        ask("[0] 返回")?;
+    }
+    Ok(())
+}
+
+/// 清理交互页面后返回用户输入，重定向输出不包含控制字符。
+pub fn submenu(prompt: &str) -> Result<String> {
+    let choice = ask(prompt)?;
+    clear_screen();
+    Ok(choice)
+}
+
 /// 展示本地项目识别依据。
 pub fn info(p: &Project) {
+    let (multi, platform) = match p.multiplatform {
+        Some(true) => ("是", "windows / amd64"),
+        Some(false) => ("否", "省略"),
+        None => ("未知", "未知"),
+    };
     println!(
-        "  项目 ID      {}\n  PI 协议版本  {}\n  项目版本     {}\n  客户端入口   {}\n  项目目录     {}\n  声明仓库     {}\n  更新仓库     {}\n  识别方式     {}\n  镜像 RID     {}\n  镜像状态     {}",
+        "  项目 ID      {}\n  PI 协议版本  {}\n  项目版本     {}\n  客户端入口   {}\n  项目目录     {}\n  声明仓库     {}\n  更新仓库     {}\n  识别方式     {}\n  镜像 RID     {}\n  多平台       {multi}\n  平台参数     {platform}\n  镜像状态     {}",
         p.project,
         p.interface_version,
         p.current_version,
@@ -80,116 +279,207 @@ fn channel(c: Channel) -> &'static str {
     }
 }
 
-/// 显示会话设置，手动代理只展示是否已设置。
-fn settings(s: &mut Settings) -> Result<()> {
-    loop {
-        let proxy = match s.proxy.as_deref() {
-            None => "跟随系统环境",
-            Some("") => "直连",
-            Some(_) => "手动指定",
-        };
-        println!(
-            "\n  [1] 更新频道      {}\n  [2] 更新来源      {}\n  [3] 下载线程      {}\n  [4] 代理设置      {}\n  [5] 重置本次设置\n  [0] 返回\n\n  设置仅在本次运行期间有效。MirrorChyan 固定使用单连接。",
-            channel(s.channel),
-            source(s.source),
-            s.threads,
-            proxy
-        );
-        match ask("请选择操作")?.as_str() {
-            "1" => {
-                s.channel = match ask("[1] 正式版  [2] Beta  [3] Alpha  [0] 返回")?.as_str() {
-                    "1" => Channel::Stable,
-                    "2" => Channel::Beta,
-                    "3" => Channel::Alpha,
-                    _ => continue,
-                }
-            }
-            "2" => {
-                s.source = match ask("[1] 自动  [2] GitHub  [3] MirrorChyan  [0] 返回")?.as_str()
-                {
-                    "1" => Source::Auto,
-                    "2" => Source::Github,
-                    "3" => Source::Mirrorchyan,
-                    _ => continue,
-                }
-            }
-            "3" => match ask("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
-                Ok(n @ 1..=32) => s.threads = n,
-                Ok(0) => (),
-                _ => println!("请填写 1～32 之间的整数"),
-            },
-            "4" => {
-                s.proxy = match ask("[1] 跟随环境  [2] 手动指定  [3] 直连  [0] 返回")?.as_str()
-                {
-                    "1" => None,
-                    "2" => {
-                        let url = ask("请输入不含凭据的代理地址，0 返回")?;
-                        if url == "0" {
-                            continue;
-                        }
-                        if let Err(e) = validate_proxy(&url) {
-                            eprintln!("{e}");
-                            continue;
-                        }
-                        Some(url)
-                    }
-                    "3" => Some(String::new()),
-                    _ => continue,
-                }
-            }
-            "5" => *s = Settings::default(),
-            "0" => return Ok(()),
-            _ => println!("请输入菜单编号"),
-        }
+/// 主菜单和设置页只显示代理模式，避免回显用户填写的地址。
+fn proxy_mode(s: &Settings) -> &'static str {
+    match s.proxy.as_deref() {
+        None => "跟随系统环境",
+        Some("") => "直连",
+        Some(_) => "手动指定",
     }
 }
 
-/// 只在用户选择并确认后查询有效期。
-fn mirror(p: &Project, session: &mut Session) -> Result<()> {
-    loop {
-        let (multi, platform) = match p.multiplatform {
-            Some(true) => ("是", "windows / amd64"),
-            Some(false) => ("否", "省略"),
-            None => ("未知", "未知"),
-        };
-        println!(
-            "\n  资源标识    {}\n  多平台      {multi}\n  平台参数    {platform}\n  镜像状态    {}\n  CDK 状态    {}\n  有效期      {}\n\n  [1] 输入或更换 CDK\n  [2] 查询 CDK 有效期\n  [3] 清除当前 CDK\n  [0] 返回",
-            p.rid.as_deref().unwrap_or("未声明"),
-            p.mirror_status(),
-            if session.key.is_empty() {
-                "未设置"
-            } else {
-                "已设置（本次会话）"
-            },
-            session
-                .expires
-                .map(|t| expiry(Some(t)))
-                .unwrap_or_else(|| "尚未查询".to_string())
-        );
-        match ask("请选择操作")?.as_str() {
-            "1" | "2" if !p.mirror_enabled => println!("{}", p.mirror_status()),
-            "1" => {
-                session.key = read_key()?;
-                session.expires = None
-            }
-            "2" if session.key.is_empty() => println!("请先提供本次使用的 CDK"),
-            "2" => {
-                Mode::default().confirm("查询可能消耗一次当日下载额度，继续吗")?;
-                session.expires = Provider::new(&session.settings)?.check_cdk(
-                    p,
-                    session.settings.channel,
-                    &session.key,
-                )?;
-                println!("CDK 有效期    {}", expiry(session.expires))
-            }
-            "3" => {
-                session.key.clear();
-                session.expires = None
-            }
-            "0" => return Ok(()),
-            _ => println!("请输入菜单编号"),
+/// 从主界面直接修改单项设置，取消或输入错误时保留原值。
+fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
+    match choice {
+        "4" => {
+            page("GitHub 代理");
+            println!(
+                "  当前代理    {}\n  适用范围    GitHub 版本查询和发行包下载",
+                proxy_mode(s)
+            );
+            println!("\n  可直接输入无凭据的代理地址，端口请按实际设置填写。");
+            println!(
+                "  HTTP 示例     http://127.0.0.1:10809\n  SOCKS5 示例   socks5://127.0.0.1:10809"
+            );
+            println!("\n  [1] 跟随系统环境    [2] 直连    [0] 返回\n");
+            let input = submenu("  请输入地址或编号")?;
+            s.proxy = match input.as_str() {
+                "0" | "" => return Ok(()),
+                "1" => None,
+                "2" => Some(String::new()),
+                _ => {
+                    validate_proxy(&input)?;
+                    Some(input)
+                }
+            };
         }
+        "6" => {
+            page("更新频道");
+            println!("  当前频道    {}\n", channel(s.channel));
+            println!(
+                "  [1] 正式版    仅正式发布\n  [2] Beta      正式版、Beta 和 RC\n  [3] Alpha     包含所有预发布版本\n  [0] 返回\n"
+            );
+            s.channel = match submenu("  请选择频道")?.as_str() {
+                "1" => Channel::Stable,
+                "2" => Channel::Beta,
+                "3" => Channel::Alpha,
+                _ => return Ok(()),
+            }
+        }
+        "7" => {
+            page("下载线程");
+            println!(
+                "  当前线程数  {}\n  适用范围    GitHub 发行包下载",
+                s.threads
+            );
+            println!("\n  请输入 1～32 之间的整数。\n  [0] 返回\n");
+            match submenu("  请输入线程数")?.parse::<u8>() {
+                Ok(n @ 1..=32) => s.threads = n,
+                Ok(0) => return Ok(()),
+                _ => return Err(Error::new(2, "请填写 1～32 之间的整数")),
+            }
+        }
+        "r" => *s = Settings::default(),
+        _ => return Err(Error::new(2, "请输入菜单编号或快捷键")),
     }
+    if let Err(e) = install::save_settings(p, s) {
+        result_page("设置未保存", || eprintln!("设置仅本次运行有效。{e}"));
+    } else if choice == "r" {
+        result_page("重置设置", || {
+            println!("  已恢复默认设置，CDK 和备份保持不变。\n");
+            println!(
+                "  GitHub 代理   {}\n  更新频道      {}\n  下载线程      {}",
+                proxy_mode(s),
+                channel(s.channel),
+                s.threads
+            );
+        });
+    }
+    Ok(())
+}
+
+/// 主菜单和输入页根据当前会话使用相同的操作名称。
+fn cdk_action(session: &Session) -> &'static str {
+    if session.key.is_empty() {
+        "配置 CDK"
+    } else {
+        "更换 CDK"
+    }
+}
+
+/// 输入页、验证结果和主菜单共用状态行，永远不包含凭据内容。
+fn cdk_details(p: &Project, session: &Session, next: &str) -> String {
+    if !p.mirror_enabled {
+        return format!(
+            "  MirrorChyan 状态    {}\n  更新来源    GitHub",
+            p.mirror_status()
+        );
+    }
+    let (status, until) = session.cdk_info();
+    let storage = match session.storage {
+        _ if session.key.is_empty() => "—",
+        CdkStorage::Temporary => "仅本次使用（环境变量）",
+        CdkStorage::Entered => "本次输入未保存（原记录不变）",
+        #[cfg(windows)]
+        CdkStorage::Saved => "Windows 凭据管理器（已加密）",
+    };
+    format!(
+        "  MirrorChyan 状态    {}{next}  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}",
+        p.mirror_status()
+    )
+}
+
+/// 新输入在独立会话中验证，只有实际更换凭据才需要丢弃原下载链接。
+fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
+    if !p.mirror_enabled {
+        return Err(Error::new(4, p.mirror_status()));
+    }
+    let mut candidate = if enter {
+        page(cdk_action(session));
+        println!("{}\n", cdk_details(p, session, "\n"));
+        println!("  回车后按 MirrorChyan 最新版本查询 CDK 状态。");
+        #[cfg(windows)]
+        println!("  验证通过后加密保存到 Windows 凭据管理器，失败保留原凭据。");
+        println!("\n  支持粘贴，括号内为输入字符数。");
+        println!("  按 ← / → 移动光标，按退格或 Delete 删除。");
+        let key = match read_key() {
+            Ok(key) => key,
+            Err(e) if e.code == 130 => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        clear_screen();
+        page("验证 CDK");
+        println!("  已接收 CDK（{} 个字符）", key.chars().count());
+        Some(Session {
+            key,
+            storage: CdkStorage::Entered,
+            settings: session.settings.clone(),
+            ..Default::default()
+        })
+    } else {
+        if session.key.is_empty() {
+            result_page("查询 CDK", || {
+                println!("  请先提供本次使用的 CDK。按 5 配置 CDK。")
+            });
+            return Ok(false);
+        }
+        page("查询 CDK");
+        println!("{}\n", cdk_details(p, session, "\n"));
+        Mode::default().confirm("按 MirrorChyan 最新版本查询 CDK 状态，继续吗")?;
+        page("查询 CDK");
+        None
+    };
+    let target = candidate.as_mut().unwrap_or(session);
+    println!("  正在查询 CDK 状态...");
+    let settings = &target.settings;
+    let result =
+        Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &target.key));
+    let save_error = match result {
+        Ok(until) => target.checked_cdk(p, until).err(),
+        Err(e) => {
+            target.authorization_failed = true;
+            target.cdk = CdkStatus::Failed(e.message);
+            None
+        }
+    };
+    result_page("CDK 验证结果", || {
+        println!("{}", cdk_details(p, target, "\n"));
+        if enter {
+            println!("\n  已接收 CDK（{} 个字符）", target.key.chars().count());
+        }
+        if let Some(e) = save_error {
+            eprintln!("  保存失败，新 CDK 仅本次使用，按 C 重试。{e}");
+        } else if enter && target.authorization_failed {
+            println!("  本次输入未生效，返回后保持原有 CDK 状态。");
+        }
+    });
+    if let Some(new) = candidate
+        && !new.authorization_failed
+    {
+        let changed = session.key != new.key;
+        *session = new;
+        return Ok(changed);
+    }
+    Ok(false)
+}
+
+/// 先清空当前会话，磁盘删除失败时明确提示，避免误认为已彻底清除。
+fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
+    session.key = Default::default();
+    session.cdk = CdkStatus::Unchecked;
+    session.storage = CdkStorage::Temporary;
+    session.authorization_failed = false;
+    #[cfg(windows)]
+    install::credentials::clear(p).map_err(|e| {
+        Error::new(
+            11,
+            format!("本次 CDK 已清空，但本机凭据未删除，下次可能重新加载。{e}"),
+        )
+    })?;
+    result_page("清除 CDK", || {
+        println!("  已清除 CDK。设置和备份保持不变。")
+    });
+    Ok(())
 }
 
 /// 只展示本地备份信息，不初始化网络客户端。
@@ -202,38 +492,100 @@ fn rollback_menu(p: &Project) -> Result<()> {
                 .to_string()
         })
         .unwrap_or_default();
+    page("回滚版本");
     println!(
-        "\n  当前版本    {}\n  备份版本    {}\n  备份时间    {time}\n\n  [1] 回滚程序，保留当前配置\n  [2] 回滚程序及备份时的配置\n  [0] 返回",
+        "  当前版本    {}\n  备份版本    {}\n  备份时间    {time}\n\n  [1] 回滚程序，保留当前配置\n  [2] 回滚程序及备份时的配置\n  [0] 返回\n",
         p.current_version, backup.version
     );
-    match ask("请选择操作")?.as_str() {
+    match submenu("  请选择回滚方式")?.as_str() {
         "1" => actions::restore(p, false, Mode::default()),
         "2" => actions::restore(p, true, Mode::default()),
         _ => Ok(()),
     }
 }
 
+/// 仅自动保存菜单输入且已验证的 CDK，环境变量、过期值及重复查询不改写凭据。
+#[test]
+#[cfg(windows)]
+fn cdk_autosave() {
+    use updater_core::install::credentials;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("interface.json"),
+        r#"{"interface_version":2,"name":"demo","github":"x/p","version":"v1"}"#,
+    )
+    .unwrap();
+    let p = Project::load(dir.path()).unwrap();
+    let mut session = Session {
+        key: String::from("private-env").into(),
+        ..Session::default()
+    };
+    let until = Some(chrono::Utc::now().timestamp() + 3600);
+    session.checked_cdk(&p, until).unwrap();
+    assert!(credentials::load(&p).unwrap().is_none());
+    session.key = String::from("private-first").into();
+    session.storage = CdkStorage::Entered;
+    session.checked_cdk(&p, until).unwrap();
+    assert!(matches!(session.storage, CdkStorage::Saved));
+    assert_eq!(session.cdk_info().0, "有效");
+    assert_eq!(
+        credentials::load(&p).unwrap().unwrap().as_str(),
+        "private-first"
+    );
+    let original = credentials::load(&p).unwrap().unwrap();
+    session.checked_cdk(&p, until).unwrap();
+    assert_eq!(credentials::load(&p).unwrap().unwrap(), original);
+    session.key = String::from("private-second").into();
+    session.storage = CdkStorage::Entered;
+    session.checked_cdk(&p, Some(1)).unwrap();
+    assert!(session.authorization_failed);
+    assert!(matches!(session.storage, CdkStorage::Entered));
+    assert_eq!(credentials::load(&p).unwrap().unwrap(), original);
+    session.checked_cdk(&p, until).unwrap();
+    assert!(!session.authorization_failed);
+    assert!(matches!(session.storage, CdkStorage::Saved));
+    assert_eq!(
+        credentials::load(&p).unwrap().unwrap().as_str(),
+        "private-second"
+    );
+    credentials::clear(&p).unwrap();
+}
+
 /// 浏览 GitHub 的整页发行记录，允许直接输入标签。
 fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
-    let mut page = 1;
+    // 打开列表时固定页长，避免调整窗口后翻页跳过记录。
+    let limit = terminal_rows().map_or(30, |rows| usize::from(rows.saturating_sub(10)));
+    let mut number = 1;
     loop {
-        let rows = provider.versions(p, page)?;
-        println!("\n  第 {page} 页    版本                      类型    状态");
-        versions(p, &rows, page);
+        let rows = provider.versions_with_limit(p, number, limit)?;
         loop {
-            let input = ask("[N] 下一页  [P] 上一页  [T] 手动输入版本号  [0] 返回")?;
+            page("指定版本");
+            println!(
+                "  当前版本    {}    GitHub 全量更新    第 {number} 页",
+                p.current_version
+            );
+            println!("\n  序号  版本                      类型    状态");
+            versions(p, &rows, number);
+            println!("\n  [N] 下一页    [P] 上一页    [T] 手动输入版本号    [0] 返回\n");
+            let input = submenu("  请输入版本序号或快捷键")?;
             match input.to_ascii_lowercase().as_str() {
                 "n" if !rows.is_empty() => {
-                    page += 1;
+                    number += 1;
                     break;
                 }
-                "p" if page > 1 => {
-                    page -= 1;
+                "p" if number > 1 => {
+                    number -= 1;
                     break;
                 }
                 "t" => {
-                    let tag = ask("请输入版本号，0 返回")?;
-                    if tag != "0" {
+                    page("手动输入版本号");
+                    println!(
+                        "  当前版本    {}\n  版本来源    GitHub 全量包",
+                        p.current_version
+                    );
+                    println!("\n  请输入完整发布标签，例如 v1.2.0。\n  [0] 返回版本列表\n");
+                    let tag = submenu("  请输入版本号")?;
+                    if tag != "0" && !tag.is_empty() {
                         return provider.by_tag(p, &tag).map(Some);
                     }
                 }
@@ -247,7 +599,7 @@ fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
                     {
                         return Ok(rows.into_iter().nth(index));
                     } else {
-                        println!("没有对应的记录或页码")
+                        result_page("指定版本", || println!("没有对应的记录或页码。"))
                     }
                 }
             }
@@ -255,98 +607,426 @@ fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
     }
 }
 
-/// 普通检查禁止自动降级，指定版本总是使用已选的 GitHub 记录。
-fn update(p: &Project, session: &mut Session, specific: bool) -> Result<()> {
-    let s = &session.settings;
-    let provider = Provider::new(s)?;
-    let r = if specific {
-        let Some(r) = choose_version(&provider, p)? else {
-            return Ok(());
-        };
-        preview(p, &r);
-        r
-    } else {
+enum Latest {
+    Pending(mpsc::Receiver<(Result<Release>, Vec<Error>, bool)>),
+    Ready {
+        release: Release,
+        cdk_status: Option<CdkStatus>,
+        fallback: Option<String>,
+    },
+    Failed {
+        error: Error,
+        cdk_status: Option<CdkStatus>,
+    },
+}
+
+impl Latest {
+    /// 启动检查可授权一次，后续刷新传入空密钥避免重复签发链接。
+    fn check(p: &Project, settings: &Settings, key: &str) -> Self {
         println!("正在检查更新...");
-        let mut warnings = vec![];
-        let r = provider.check(p, s.source, s.channel, &mut warnings)?;
-        if !actions::checked(p, s, &r, &warnings, false)? {
-            return Ok(());
-        }
-        r
-    };
-    loop {
-        match ask("[1] 下载并安装  [2] 查看完整更新日志  [0] 返回")?.as_str() {
-            "1" => return session.install(p, &provider, r, Mode::default(), None, vec![]),
-            "2" => println!(
-                "{}",
-                if r.notes.is_empty() {
-                    "此版本没有更新日志"
-                } else {
-                    &r.notes
+        let (tx, rx) = mpsc::channel();
+        let (p, s, key) = (p.clone(), settings.clone(), Zeroizing::new(key.to_owned()));
+        let had_key = !key.is_empty();
+        std::thread::spawn(move || {
+            let mut warnings = vec![];
+            let release = Provider::new(&s).and_then(|api| {
+                api.check_for_startup(&p, s.source, s.channel, &key, &mut warnings)
+            });
+            let _ = tx.send((release, warnings, had_key));
+        });
+        let mut latest = Self::Pending(rx);
+        latest.poll(Duration::from_secs(3));
+        latest
+    }
+
+    /// 超时保留正在进行的请求，查看摘要时继续取同一份结果。
+    fn poll(&mut self, timeout: Duration) {
+        let Self::Pending(rx) = self else { return };
+        *self = match rx.recv_timeout(timeout) {
+            Ok((Ok(release), warnings, had_key)) => {
+                if !interactive() && release.source == Source::Github {
+                    print_warnings(&warnings);
                 }
-            ),
-            "0" => return Ok(()),
-            _ => println!("请输入菜单编号"),
+                let cdk_status = had_key.then(|| {
+                    if let Some(error) = warnings.first() {
+                        CdkStatus::Failed(error.message.clone())
+                    } else {
+                        CdkStatus::Checked(release.expires)
+                    }
+                });
+                Self::Ready {
+                    fallback: warnings
+                        .last()
+                        .filter(|_| release.source == Source::Github)
+                        .map(|error| error.message.clone()),
+                    release,
+                    cdk_status,
+                }
+            }
+            Ok((Err(error), warnings, had_key)) => {
+                print_warnings(&warnings);
+                let cdk_status = (had_key && error.code != 2 && error.code != 3)
+                    .then(|| CdkStatus::Failed(error.message.clone()));
+                Self::Failed { error, cdk_status }
+            }
+            Err(RecvTimeoutError::Timeout) => return,
+            Err(RecvTimeoutError::Disconnected) => Self::Failed {
+                error: Error::new(4, "检查中断"),
+                cdk_status: None,
+            },
+        };
+    }
+
+    /// 每次启动检查只向会话应用一次 CDK 结果，独立的 C 查询不会被覆盖。
+    fn take_cdk_status(&mut self) -> Option<CdkStatus> {
+        match self {
+            Self::Ready { cdk_status, .. } | Self::Failed { cdk_status, .. } => cdk_status.take(),
+            Self::Pending(_) => None,
         }
+    }
+
+    /// 失败检查允许按 1 重试。
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    /// 只有当前频道存在更高版本时才提示升级。
+    fn status(&self, current: &str) -> Result<String> {
+        Ok(match self {
+            Self::Pending(_) => "检查中，按 1 查看结果".into(),
+            Self::Failed { error, .. } => format!("检查失败，按 1 重试（{error}）"),
+            Self::Ready {
+                release, fallback, ..
+            } => {
+                let state = if version::newer(&release.tag, current)? {
+                    "有新版本"
+                } else if version::newer(current, &release.tag)? {
+                    "当前版本更高"
+                } else {
+                    "已是最新"
+                };
+                match fallback {
+                    Some(reason) => format!(
+                        "{}（{state}）\n  检查提示    {reason}，已回退到 GitHub",
+                        release.tag
+                    ),
+                    None => format!("{}（{state}）", release.tag),
+                }
+            }
+        })
     }
 }
 
-/// 保留滚动记录。返回主菜单时先检查上次事务并重新读取本地 PI。
-pub fn run(mut p: Project, key: String) -> Result<()> {
+/// 用户主动查询后不再用迟到的启动状态覆盖 CDK 结果。
+fn apply_startup_cdk_status(latest: &mut Latest, session: &mut Session) {
+    if let Some(status) = latest.take_cdk_status()
+        && matches!(session.cdk, CdkStatus::Unchecked)
+    {
+        session.authorization_failed = match &status {
+            CdkStatus::Failed(_) => true,
+            CdkStatus::Checked(Some(t)) => *t > 0 && *t <= chrono::Utc::now().timestamp(),
+            _ => false,
+        };
+        session.cdk = status;
+    }
+}
+
+/// 慢请求完成后可反复查看同一结果，切换频道遇到旧版本时不提示升级。
+#[test]
+fn latest_status() {
+    let (tx, rx) = mpsc::channel();
+    let mut latest = Latest::Pending(rx);
+    latest.poll(Duration::ZERO);
+    assert!(latest.status("v1").unwrap().contains("检查中"));
+    let release = Release {
+        tag: "v2".into(),
+        prerelease: false,
+        notes: "测试".into(),
+        source: Source::Github,
+        assets: vec![],
+        expires: None,
+    };
+    tx.send((Ok(release), vec![], false)).unwrap();
+    drop(tx);
+    latest.poll(Duration::ZERO);
+    assert_eq!(latest.status("v1").unwrap(), "v2（有新版本）");
+    latest.poll(Duration::ZERO);
+    assert_eq!(latest.status("v2").unwrap(), "v2（已是最新）");
+    assert_eq!(latest.status("v3").unwrap(), "v2（当前版本更高）");
+}
+
+/// 菜单重绘后，仍可看到自动切换来源的原因。
+#[test]
+fn fallback_stays_in_version_status() {
+    let (tx, rx) = mpsc::channel();
+    let mut latest = Latest::Pending(rx);
+    let release = Release {
+        tag: "v2".into(),
+        prerelease: false,
+        notes: String::new(),
+        source: Source::Github,
+        assets: vec![],
+        expires: None,
+    };
+    tx.send((Ok(release), vec![Error::new(4, "镜像超时")], false))
+        .unwrap();
+    latest.poll(Duration::ZERO);
+    let status = latest.status("v1").unwrap();
+    assert!(status.contains("镜像超时") && status.contains("GitHub"));
+}
+
+/// 启动查询晚于手动 C 查询完成时，不能覆盖用户刚确认的 CDK 状态。
+#[test]
+fn late_startup_cdk_status_preserves_manual_result() {
+    let release = Release {
+        tag: "v2".into(),
+        prerelease: false,
+        notes: String::new(),
+        source: Source::Github,
+        assets: vec![],
+        expires: Some(2_000_000_000),
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut latest = Latest::Pending(rx);
+    tx.send((Ok(release), vec![], true)).unwrap();
+    drop(tx);
+    latest.poll(Duration::ZERO);
+
     let mut session = Session {
-        key,
+        key: "test-key".to_owned().into(),
+        cdk: CdkStatus::Failed("手动查询失败".into()),
+        authorization_failed: true,
         ..Default::default()
     };
+    apply_startup_cdk_status(&mut latest, &mut session);
+    assert!(matches!(session.cdk, CdkStatus::Failed(_)));
+    assert!(session.authorization_failed);
+
+    let (tx, rx) = mpsc::channel();
+    let mut latest = Latest::Pending(rx);
+    tx.send((Err(Error::new(11, "CDK 无效")), vec![], true))
+        .unwrap();
+    drop(tx);
+    latest.poll(Duration::ZERO);
+    let mut session = Session {
+        key: "test-key".to_owned().into(),
+        cdk: CdkStatus::Checked(Some(2_000_000_000)),
+        ..Default::default()
+    };
+    apply_startup_cdk_status(&mut latest, &mut session);
+    assert!(matches!(
+        session.cdk,
+        CdkStatus::Checked(Some(2_000_000_000))
+    ));
+    assert!(!session.authorization_failed);
+}
+
+/// 完整日志只接受返回操作，退出后清屏，交由来源页重新渲染。
+fn full_notes(r: &Release) -> Result<()> {
+    page("完整更新日志");
+    println!("  版本    {}\n", r.tag);
+    if r.notes.is_empty() {
+        println!("此版本没有更新日志");
+    } else {
+        println!("{}", r.notes);
+    }
+    return_from_view()?;
+    clear_screen();
+    Ok(())
+}
+
+/// 摘要只提供日志和返回，不触发选包或安装。
+fn update_summary(p: &Project, settings: &Settings, r: &Release) -> Result<()> {
+    page("更新摘要");
+    actions::checked(p, settings, r, &[], false)?;
+    if submenu("  [2] 查看完整更新日志    [0] 返回")? == "2" {
+        full_notes(r)?;
+    }
+    Ok(())
+}
+
+/// 执行更新复用启动检查结果，只有指定版本允许降级。
+fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Result<()> {
+    let provider = Provider::new(&session.settings)?;
+    let r = if let Some(r) = latest {
+        if !version::newer(&r.tag, &p.current_version)? {
+            result_page("无需更新", || {
+                println!(
+                    "  当前版本    {}\n  最新版本    {}",
+                    p.current_version, r.tag
+                );
+            });
+            return Ok(());
+        }
+        let mut r = r.clone();
+        if session.authorization_failed && r.source == Source::Mirrorchyan {
+            r.assets.clear();
+        }
+        r
+    } else {
+        let Some(r) = choose_version(&provider, p)? else {
+            return Ok(());
+        };
+        loop {
+            page("指定版本详情");
+            preview(p, &r);
+            match submenu("  [1] 下载并安装    [2] 查看完整更新日志    [0] 返回")?.as_str()
+            {
+                "1" => break,
+                "2" => full_notes(&r)?,
+                "0" => return Ok(()),
+                _ => result_page("指定版本", || println!("请输入菜单编号。")),
+            }
+        }
+        r
+    };
+    session.install(p, &provider, r, Mode::default(), None, vec![])
+}
+
+/// 菜单启动时检查一次，项目或查询条件改变后重新检查。
+pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
+    let mut settings = install::load_settings(&p.root).unwrap_or_else(|e| {
+        result_page("读取设置失败", || eprintln!("{e}，使用默认设置。"));
+        Settings::default()
+    });
+    let source_changed = settings.source != Source::Auto;
+    settings.source = Source::Auto;
+    if source_changed && let Err(e) = install::save_settings(&p, &settings) {
+        result_page("设置未保存", || eprintln!("设置仅本次运行有效。{e}"));
+    }
+    let mut session = Session {
+        key: if p.mirror_enabled {
+            key
+        } else {
+            Default::default()
+        },
+        settings,
+        ..Default::default()
+    };
+    #[cfg(windows)]
+    if session.key.is_empty() && p.mirror_enabled {
+        match install::credentials::load(&p) {
+            Ok(Some(key)) => {
+                session.key = key;
+                session.storage = CdkStorage::Saved;
+            }
+            Ok(None) => (),
+            Err(e) => result_page("读取 CDK 失败", || {
+                eprintln!("无法读取已保存的 CDK，原凭据已保留。按 5 重新输入或使用 GitHub。{e}")
+            }),
+        }
+    }
+    let mut latest = Latest::check(&p, &session.settings, &session.key);
     loop {
+        latest.poll(Duration::ZERO);
+        apply_startup_cdk_status(&mut latest, &mut session);
         let s = &session.settings;
+        let previous = (s.source, s.channel);
         let backup = match rollback::info(&p.root) {
             Ok(Some(b)) => b.version,
             Ok(None) => "无".into(),
             Err(e) => e.message,
         };
-        let provider = if s.source == Source::Auto {
-            if p.mirror_enabled {
-                "自动（MirrorChyan 优先）"
-            } else {
-                "自动（GitHub）"
-            }
+        let proxy = proxy_mode(s);
+        let (cdk_action, cdk_commands) = if p.mirror_enabled {
+            (cdk_action(&session), "    [C] 查询 CDK    [X] 清除 CDK")
         } else {
-            source(s.source)
+            ("CDK 不可用", "")
         };
+        // 小窗口里合并短行，给回车留一行，避免旧版控制台把菜单顶部推入历史。
+        let compact = terminal_rows().is_some_and(|rows| rows < 30);
+        let (gap, next) = if compact { ("", "  ") } else { ("\n", "\n") };
+        clear_screen();
         println!(
-            "\n╭──────────────────────────────────────────────────╮\n│                 MaaUpdater v{}                │\n│          MaaFramework Project Updater            │\n╰──────────────────────────────────────────────────╯\n\n  项目名称    {}\n  当前版本    {}\n  客户端      {}\n  运行平台    Windows x86_64\n  项目目录    {}\n\n  更新频道    {}\n  更新来源    {provider}\n  MirrorChyan {}\n  本地备份    {backup}\n\n  [1] 检查更新\n  [2] 指定版本\n  [3] 回滚版本\n  [4] 更新设置\n  [5] MirrorChyan 管理\n  [6] 项目信息\n\n  [0] 退出\n",
-            env!("CARGO_PKG_VERSION"),
+            "{gap}{}{gap}\n  项目名称    {}{next}  当前版本    {}\n  最新版本    {}\n  客户端      {} · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
+             {gap}{}\n\
+             {gap}  [U] 执行更新    [1] 更新摘要    [2] 指定版本    [3] 回滚版本\n\
+             {gap}  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}{next}  [5] {cdk_action}\n  [6] 更新频道      {}{next}  [7] 下载线程      {}（仅 GitHub）\n\
+             {gap}  [8] 项目信息{cdk_commands}\n  [R] 重置设置    [0] 退出\n\
+             {gap}  更新前请退出项目客户端。{gap}",
+            heading("MaaPiCli 项目更新器"),
             p.label,
             p.current_version,
-            if p.entry.is_some() {
-                "MaaPiCli"
-            } else {
-                "未知或冲突"
-            },
+            latest.status(&p.current_version)?,
+            p.entry.unwrap_or("未知或冲突"),
             directory(&p),
+            cdk_details(&p, &session, next),
             channel(s.channel),
-            p.mirror_status()
+            s.threads,
         );
-        let result = match ask("请选择操作")?.as_str() {
-            "1" => update(&p, &mut session, false),
-            "2" => update(&p, &mut session, true),
+        let choice = ask("请选择操作")?.to_ascii_lowercase();
+        if choice.is_empty() {
+            continue;
+        }
+        if choice == "0" {
+            return Ok(());
+        }
+        clear_screen();
+        let mut cdk_changed = false;
+        let result = match choice.as_str() {
+            "1" | "u" => {
+                if latest.failed() {
+                    // 重试只取版本信息，待执行更新时再申请缺失的链接。
+                    latest = Latest::check(&p, &session.settings, "");
+                    clear_screen();
+                } else {
+                    latest.poll(Duration::from_secs(3));
+                }
+                apply_startup_cdk_status(&mut latest, &mut session);
+                match &latest {
+                    Latest::Ready { release, .. } if choice == "1" => {
+                        update_summary(&p, &session.settings, release)
+                    }
+                    Latest::Ready { release, .. } => update(&p, &mut session, Some(release)),
+                    Latest::Failed { error, .. } => {
+                        result_page("检查更新失败", || println!("错误：{error}"));
+                        Ok(())
+                    }
+                    Latest::Pending(_) => {
+                        result_page("检查更新", || {
+                            println!("正在检查更新，请稍后按 1 查看结果。")
+                        });
+                        Ok(())
+                    }
+                }
+            }
+            "2" => update(&p, &mut session, None),
             "3" => rollback_menu(&p),
-            "4" => settings(&mut session.settings),
-            "5" => mirror(&p, &mut session),
-            "6" => {
+            "5" | "c" => cdk(&p, &mut session, choice == "5").map(|changed| cdk_changed = changed),
+            "x" if p.mirror_enabled => clear_cdk(&p, &mut session),
+            "8" => {
+                page("项目信息");
                 info(&p);
-                Ok(())
+                return_from_view()
             }
-            "0" => return Ok(()),
-            _ => {
-                println!("请输入菜单编号");
-                continue;
-            }
+            choice => setting(&p, choice, &mut session.settings),
         };
         if let Err(e) = result {
-            eprintln!("提示 · {e}")
+            if e.code == 130 {
+                result_page("操作取消", || eprintln!("{e}"));
+            } else {
+                result_page("操作失败", || eprintln!("错误：{e}"));
+            }
         }
         install::recover(&p.root)?;
-        p = Project::load(&p.root)?;
+        let next = Project::load(&p.root)?;
+        if next.project != p.project || next.rid != p.rid || next.mirror_enabled != p.mirror_enabled
+        {
+            session = Session {
+                settings: session.settings,
+                ..Default::default()
+            };
+        }
+        let s = &session.settings;
+        if session.startup_link_failed
+            || cdk_changed
+            || choice == "x"
+            || next != p
+            || previous != (s.source, s.channel)
+        {
+            session.startup_link_failed = false;
+            latest = Latest::check(&next, s, "");
+        }
+        p = next;
     }
 }
