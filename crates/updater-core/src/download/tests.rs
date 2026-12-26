@@ -40,6 +40,7 @@ fn github_asset_api() {
             proxy: Some(String::new()),
             ..Default::default()
         },
+        Source::Github,
         true,
     )
     .unwrap();
@@ -87,6 +88,11 @@ fn transfer_modes() {
             &Settings {
                 proxy: Some(String::new()),
                 ..Default::default()
+            },
+            if single {
+                Source::Mirrorchyan
+            } else {
+                Source::Github
             },
             true,
         )

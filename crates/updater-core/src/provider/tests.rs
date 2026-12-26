@@ -277,3 +277,323 @@ fn invalid_mirror_package() {
     assert_eq!(sent.lock().unwrap().len(), 2);
     assert!(warnings.is_empty());
 }
+
+/// 镜像查询和 CDK 直连，按标签回退与手动浏览共用 GitHub 代理。
+#[test]
+fn github_proxy_routing() {
+    let (mirror, mirror_calls) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"cdk_expired_time":2000000000}}),
+        ),
+    ]);
+    let (github, github_calls) = server(vec![
+        (200, "", json!({"tag_name":"v2"})),
+        (200, "", json!([])),
+    ]);
+    let mut api = Provider::new(&Settings {
+        proxy: Some(github.github),
+        ..Settings::default()
+    })
+    .unwrap();
+    api.mirror = mirror.mirror;
+    api.github = "http://github.invalid".into();
+    let mut warnings = vec![];
+    let p = demo();
+    let release = api
+        .check(&p, Source::Auto, Channel::Beta, &mut warnings)
+        .unwrap();
+    api.resolve(&p, release, Source::Auto, Channel::Beta, "", &mut warnings)
+        .unwrap();
+    api.versions(&p, 1).unwrap();
+    api.check_cdk(&p, Channel::Beta, "private").unwrap();
+    let github = github_calls.lock().unwrap();
+    let mirror = mirror_calls.lock().unwrap();
+    assert_eq!((github.len(), mirror.len()), (2, 3));
+    assert!(github[0].contains("github.invalid/repos/org/demo/releases/tags/v2"));
+    assert!(github[1].contains("github.invalid/repos/org/demo/releases?"));
+    assert!(mirror[1].contains("cdk=&"));
+    assert!(mirror[2].starts_with("GET /api/resources/") && mirror[2].contains("cdk=private"));
+    assert!(warnings.is_empty());
+}
+
+/// 终端按窗口高度翻页，命令行子命令仍使用原来的每页 30 条。
+#[test]
+fn menu_page_size() {
+    let (api, requests) = server(vec![(200, "", json!([])), (200, "", json!([]))]);
+    api.versions_with_limit(&demo(), 2, 8).unwrap();
+    api.versions(&demo(), 1).unwrap();
+    let requests = requests.lock().unwrap();
+    assert!(requests[0].contains("per_page=8&page=2 "));
+    assert!(requests[1].contains("per_page=30&page=1 "));
+}
+
+/// 启动时的有效 CDK 直接按真实本地版本授权一次并缓存下载地址。
+#[test]
+fn startup_authorized_release_is_reused() {
+    let mut project = demo();
+    project.current_version = "v1".into();
+    let (api, sent) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{
+            "version_name":"v2",
+            "release_note":"普通摘要\n私密 CDK hidden-key\n下载 https://cdn.example/package?token=signed",
+            "cdk_expired_time":2000000000,
+            "url":"https://cdn.example/package?token=signed",
+            "sha256":"a".repeat(64),"update_type":"full","filesize":100
+        }}),
+    )]);
+    let mut warnings = Vec::new();
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Auto,
+            Channel::Beta,
+            "hidden-key",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(release.tag, "v2");
+    assert_eq!(release.expires, Some(2000000000));
+    assert_eq!(release.notes, "普通摘要");
+    assert_eq!(release.select(None).unwrap().size, Some(100));
+    let ready = api
+        .resolve(
+            &project,
+            release,
+            Source::Auto,
+            Channel::Beta,
+            "hidden-key",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(ready.source, Source::Mirrorchyan);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(!serde_json::to_string(&ready).unwrap().contains("signed"));
+    assert!(!format!("{ready:?}").contains("signed"));
+}
+
+/// 启动时本地已是最新版本也应保留有效期，但不申请更新地址。
+#[test]
+fn startup_latest_still_has_cdk_expiry() {
+    let mut project = demo();
+    project.current_version = "v2".into();
+    let (api, sent) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","cdk_expired_time":2000000000}}),
+    )]);
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Auto,
+            Channel::Beta,
+            "hidden-key",
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(release.expires, Some(2000000000));
+    assert!(release.assets.is_empty());
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert!(sent.lock().unwrap()[0].contains("current_version=v2&cdk=hidden-key"));
+}
+
+/// 无效 CDK 后先匿名重查相同频道和平台，成功时保留错误并返回公开摘要。
+#[test]
+fn startup_invalid_key_rechecks_anonymously() {
+    let mut project = demo();
+    project.current_version = "v1".into();
+    let (api, sent) = server(vec![
+        (403, "", json!({"code":7002,"msg":"hidden-key"})),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","release_note":"公开摘要"}}),
+        ),
+    ]);
+    let mut warnings = Vec::new();
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Auto,
+            Channel::Beta,
+            "hidden-key",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(release.tag, "v2");
+    assert_eq!(release.notes, "公开摘要");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].business_code, Some(7002));
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("current_version=v1&cdk=hidden-key"));
+    assert!(requests[1].contains("current_version=v1&cdk=&"));
+}
+
+/// MirrorChyan 认证和匿名查询都失败时改用 GitHub 查询最新版本。
+#[test]
+fn startup_mirror_failures_fall_back_to_github() {
+    let asset = json!({"name":"Demo-win-x64.zip","browser_download_url":"https://github.com/demo.zip","digest":format!("sha256:{}", "a".repeat(64))});
+    let (api, sent) = server(vec![
+        (200, "", json!({"code":8001,"msg":"hidden-key"})),
+        (503, "", json!({"code":1})),
+        (200, "", json!({"tag_name":"v2","assets":[asset]})),
+    ]);
+    let mut warnings = Vec::new();
+    let release = api
+        .check_for_startup(
+            &demo(),
+            Source::Auto,
+            Channel::Stable,
+            "hidden-key",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(release.tag, "v2");
+    assert_eq!(release.source, Source::Github);
+    assert_eq!(sent.lock().unwrap().len(), 3);
+    assert!(sent.lock().unwrap()[0].contains("cdk=hidden-key"));
+    assert!(sent.lock().unwrap()[1].contains("cdk=&"));
+    assert!(warnings.iter().any(|e| e.business_code == Some(8001)));
+    assert!(warnings.iter().all(|e| !e.message.contains("hidden-key")));
+}
+
+/// 旧版查询状态先匿名获取镜像原标签，带密钥的请求只检查同版本。
+#[test]
+fn cdk_lookup() {
+    let mut project = demo();
+    project.current_version = "v1".into();
+    let latest = json!({"code":0,"data":{"version_name":"v2"}});
+    let (api, sent) = server(vec![
+        (200, "", latest.clone()),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","cdk_expired_time":2000000000}}),
+        ),
+        (200, "", latest.clone()),
+        (200, "", latest.clone()),
+        (200, "", latest),
+        (403, "", json!({"code":7002,"msg":"private"})),
+    ]);
+    let check = || api.check_cdk(&project, Channel::Beta, "private");
+    assert_eq!(check().unwrap(), Some(2000000000));
+    assert_eq!(check().unwrap(), None);
+    let err = check().unwrap_err();
+    assert!(err.message.contains("CDK 无效") && !err.message.contains("private"));
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 6);
+    let (pairs, remainder) = sent.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for pair in pairs {
+        assert!(pair[0].contains("current_version=v1&cdk=&"));
+        assert!(pair[1].contains("current_version=v2&cdk=private&"));
+        assert!(pair.iter().all(|line| line.contains("channel=beta")
+            && line.contains("os=windows&arch=amd64")
+            && line.contains("/latest?")));
+    }
+}
+
+/// 无法确认最新版本时不发送密钥，也不回退到本地旧版本申请下载。
+#[test]
+fn cdk_requires_latest() {
+    for data in [json!({}), json!({"version_name":"v2-alpha.1"})] {
+        let (api, sent) = server(vec![(200, "", json!({"code":0,"data":data}))]);
+        assert!(api.check_cdk(&demo(), Channel::Beta, "private").is_err());
+        let calls = sent.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("cdk=&") && !calls[0].contains("private"));
+    }
+}
+
+/// 禁用镜像的项目直接查询 GitHub，环境变量中的密钥不能出现在请求里。
+#[test]
+fn startup_without_mirror() {
+    let mut project = demo();
+    project.mirror_enabled = false;
+    project.adapted = true;
+    project.repo = "MAA1999/m9a-cli".into();
+    let (api, sent) = server(vec![(200, "", json!({"tag_name":"v2"}))]);
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Auto,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap();
+    assert_eq!(release.source, Source::Github);
+    assert!(api.check_cdk(&project, Channel::Stable, "secret").is_err());
+    assert_eq!(
+        *sent.lock().unwrap(),
+        ["GET /repos/MAA1999/m9a-cli/releases/latest HTTP/1.1"]
+    );
+}
+
+/// 启动收到增量时仅保留版本信息，安装时须按原标签重新获取整包。
+#[test]
+fn startup_patch_never_installed_as_full() {
+    let (api, sent) = server(vec![
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","url":"https://cdn.example/patch","sha256":"b".repeat(64)}}),
+        ),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","update_type":"full","url":"https://cdn.example/full","sha256":"a".repeat(64)}}),
+        ),
+    ]);
+    let mut warnings = vec![];
+    let release = api
+        .check_for_startup(
+            &demo(),
+            Source::Auto,
+            Channel::Stable,
+            "secret",
+            &mut warnings,
+        )
+        .unwrap();
+    assert!(release.assets.is_empty());
+    let ready = api
+        .resolve(
+            &demo(),
+            release,
+            Source::Auto,
+            Channel::Stable,
+            "secret",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(ready.select(None).unwrap().url, "https://cdn.example/full");
+    assert!(sent.lock().unwrap()[1].contains("current_version=&cdk=secret"));
+    assert!(warnings.is_empty());
+}
+
+/// 启动返回的异常整包与正常授权路径一样必须停止，不能触发来源回退。
+#[test]
+fn startup_bad_platform() {
+    let (api, sent) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","update_type":"full","os":"linux","url":"https://cdn.example/full","sha256":"a".repeat(64)}}),
+    )]);
+    let err = api
+        .check_for_startup(
+            &demo(),
+            Source::Auto,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap_err();
+    assert_eq!(err.code, 7);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}

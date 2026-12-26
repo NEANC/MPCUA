@@ -35,8 +35,19 @@ fn failure(status: u16, code: Option<i64>) -> Error {
 }
 
 impl Provider {
+    /// 保留未包含 CDK 或下载链接的更新日志行。
+    fn startup_notes(note: &str, key: &str) -> String {
+        note.lines()
+            .filter(|line| {
+                !line.contains(key) && !line.contains("http://") && !line.contains("https://")
+            })
+            .map(clean)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// 查询和授权共享接口，禁止重定向和重复申请签名链接。
-    fn mirror_get(&self, p: &Project, channel: Channel, key: &str) -> Result<Value> {
+    fn mirror_get(&self, p: &Project, channel: Channel, current: &str, key: &str) -> Result<Value> {
         if !p.mirror_enabled {
             return Err(Error::new(4, p.mirror_status()));
         }
@@ -45,11 +56,12 @@ impl Provider {
             .as_deref()
             .ok_or_else(|| Error::new(4, "项目未声明镜像资源"))?;
         let mut request = self
-            .client
+            .mirror_client
             .get(format!("{}/api/resources/{rid}/latest", self.mirror))
             .query(&[
                 ("user_agent", "MaaUpdater"),
                 ("channel", channel.name()),
+                ("current_version", current),
                 ("cdk", key),
             ]);
         if p.multiplatform == Some(true) {
@@ -80,8 +92,15 @@ impl Provider {
         p: &Project,
         channel: Channel,
         key: &str,
+        startup: bool,
     ) -> Result<Release> {
-        let data = self.mirror_get(p, channel, key)?;
+        // 带本地版本检查，实际申请整包时留空，避免签发增量包。
+        let current = if startup || key.is_empty() {
+            &p.current_version
+        } else {
+            ""
+        };
+        let data = self.mirror_get(p, channel, current, key)?;
         let tag = remote_tag(data["version_name"].as_str().unwrap_or_default())?;
         let mut r = Release {
             prerelease: !version::parse(&tag)?.pre.is_empty(),
@@ -97,20 +116,36 @@ impl Provider {
         if key.is_empty() {
             r.notes = clean(data["release_note"].as_str().unwrap_or_default());
         } else {
+            r.expires = data["cdk_expired_time"].as_i64();
             let url = data["url"].as_str().unwrap_or_default();
+            if startup {
+                r.notes =
+                    Self::startup_notes(data["release_note"].as_str().unwrap_or_default(), key);
+                // 主线只安装完整包。增量响应仅用于展示，用户选择更新后再取同版本整包。
+                if !version::newer(&r.tag, &p.current_version)?
+                    || url.is_empty()
+                    || data["update_type"] == "incremental"
+                {
+                    return Ok(r);
+                }
+            }
             let hash = data["sha256"].as_str().and_then(digest);
             let size = data["filesize"].as_u64();
             if data["update_type"] != "full"
+                || (p.multiplatform == Some(true)
+                    && (data["os"]
+                        .as_str()
+                        .is_some_and(|v| !matches!(v, "windows" | "win"))
+                        || data["arch"].as_str().is_some_and(|v| v != "amd64")))
                 || !valid_url(url)
                 || hash.is_none()
                 || (!data["filesize"].is_null() && size.unwrap_or_default() == 0)
             {
                 return Err(Error::new(
                     7,
-                    "MirrorChyan 需要有效的 HTTPS 整包、文件大小和 SHA-256",
+                    "MirrorChyan 整包的平台、HTTPS 地址、文件大小或 SHA-256 无效",
                 ));
             }
-            r.expires = data["cdk_expired_time"].as_i64();
             r.assets.push(Asset {
                 name: "MirrorChyan.zip".into(),
                 size,
@@ -122,11 +157,13 @@ impl Provider {
         Ok(r)
     }
 
-    /// 用户单独确认后查询一次有效期，丢弃返回的下载地址。
+    /// 先匿名取最新标签，再按同版本查有效期，避免旧版用户顺带申请下载地址。
     pub fn check_cdk(&self, p: &Project, channel: Channel, key: &str) -> Result<Option<i64>> {
         if key.is_empty() {
             return Err(Error::new(11, "请先提供本次使用的 CDK"));
         }
-        Ok(self.mirror_get(p, channel, key)?["cdk_expired_time"].as_i64())
+        let latest = self.mirror_release(p, channel, "", false)?;
+        let data = self.mirror_get(p, channel, &latest.tag, key)?;
+        Ok(data["cdk_expired_time"].as_i64())
     }
 }

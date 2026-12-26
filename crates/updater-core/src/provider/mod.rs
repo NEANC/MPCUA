@@ -45,7 +45,7 @@ pub struct Settings {
     pub channel: Channel,
     pub source: Source,
     pub threads: u8,
-    /// None 跟随环境，空字符串显式直连。
+    /// 仅 GitHub 使用代理。None 跟随环境，空字符串显式直连。
     pub proxy: Option<String>,
 }
 impl Default for Settings {
@@ -149,8 +149,8 @@ pub fn validate_proxy(value: &str) -> Result<reqwest::Proxy> {
     reqwest::Proxy::all(url).map_err(|_| error())
 }
 
-/// API 禁止重定向，资产下载仅跟随 HTTPS 地址。
-pub(crate) fn client(settings: &Settings, download: bool) -> Result<Client> {
+/// 按实际来源选择代理，确保整包重定向和分段下载沿用同一代理。
+pub(crate) fn client(settings: &Settings, source: Source, download: bool) -> Result<Client> {
     let policy = if download {
         Policy::custom(|a| {
             if a.previous().len() >= 8 || a.url().scheme() != "https" {
@@ -162,18 +162,16 @@ pub(crate) fn client(settings: &Settings, download: bool) -> Result<Client> {
     } else {
         Policy::none()
     };
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .redirect(policy)
         .user_agent(concat!("MaaUpdater/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(if download { 1800 } else { 30 }));
-    if let Some(ref proxy) = settings.proxy {
-        builder = if proxy.is_empty() {
-            builder.no_proxy()
-        } else {
-            builder.proxy(validate_proxy(proxy)?)
-        };
-    }
+    let builder = match (source, settings.proxy.as_deref()) {
+        (Source::Github, None) => builder,
+        (Source::Github, Some(proxy)) if !proxy.is_empty() => builder.proxy(validate_proxy(proxy)?),
+        _ => builder.no_proxy(),
+    };
     builder
         .build()
         .map_err(|_| Error::new(4, "无法初始化网络客户端"))
@@ -210,7 +208,8 @@ fn fallback_error(mut error: Error, warnings: &[Error]) -> Error {
 }
 
 pub struct Provider {
-    client: Client,
+    github_client: Client,
+    mirror_client: Client,
     github: String,
     mirror: String,
     retry_delay: Duration,
@@ -220,7 +219,8 @@ impl Provider {
     /// 生产接口固定，项目声明只能提供仓库和资源标识。
     pub fn new(settings: &Settings) -> Result<Self> {
         Ok(Self {
-            client: client(settings, false)?,
+            github_client: client(settings, Source::Github, false)?,
+            mirror_client: client(settings, Source::Mirrorchyan, false)?,
             github: "https://api.github.com".into(),
             mirror: "https://mirrorchyan.com".into(),
             retry_delay: Duration::from_secs(10),
@@ -237,7 +237,7 @@ impl Provider {
     ) -> Result<Release> {
         version::parse(&p.current_version)?;
         if source == Source::Mirrorchyan || (source == Source::Auto && p.mirror_enabled) {
-            match self.mirror_release(p, channel, "") {
+            match self.mirror_release(p, channel, "", false) {
                 Ok(r) => return Ok(r),
                 Err(e) if source == Source::Auto => warnings.push(e),
                 Err(e) => return Err(e),
@@ -247,7 +247,27 @@ impl Provider {
             .map_err(|e| fallback_error(e, warnings))
     }
 
-    /// 用户决定安装后才授权。已选版本不可变，包验证错误不触发回退。
+    /// 菜单优先复用启动授权，失败时先匿名检查镜像，再按来源规则回退。
+    pub fn check_for_startup(
+        &self,
+        p: &Project,
+        source: Source,
+        channel: Channel,
+        key: &str,
+        warnings: &mut Vec<Error>,
+    ) -> Result<Release> {
+        if !key.is_empty() && p.mirror_enabled && source != Source::Github {
+            version::parse(&p.current_version)?;
+            match self.mirror_release(p, channel, key, true) {
+                Ok(r) => return Ok(r),
+                Err(e) if e.code == 7 => return Err(e),
+                Err(e) => warnings.push(e),
+            }
+        }
+        self.check(p, source, channel, warnings)
+    }
+
+    /// 复用已验证整包或为所选版本授权，包验证错误不触发回退。
     pub fn resolve(
         &self,
         p: &Project,
@@ -258,11 +278,11 @@ impl Provider {
         warnings: &mut Vec<Error>,
     ) -> Result<Release> {
         p.require_entry()?;
-        if r.source == Source::Github {
+        if r.source == Source::Github || !r.assets.is_empty() {
             return Ok(r);
         }
         if !key.is_empty() {
-            match self.mirror_release(p, channel, key) {
+            match self.mirror_release(p, channel, key, false) {
                 Ok(a) if version::parse(&r.tag)? == version::parse(&a.tag)? => return Ok(a),
                 Ok(_) => {
                     let e = Error::new(4, "镜像授权版本发生变化，停止使用该授权");
