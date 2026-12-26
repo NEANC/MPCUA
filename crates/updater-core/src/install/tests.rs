@@ -185,3 +185,77 @@ fn occupied() {
     assert_eq!(upgrade(d.path(), 2, &|_| {}).unwrap_err().code, 8);
     assert_eq!(Project::load(d.path()).unwrap().current_version, "v1");
 }
+
+/// 写菜单设置与安装互斥，且不触碰已有暂存文件。
+#[test]
+fn settings_only_lock_state() {
+    let d = fixture();
+    let p = Project::load(d.path()).unwrap();
+    let store = Store::open(&p.root).unwrap();
+    assert!(save_settings(&p, &Settings::default()).is_err());
+    let staging = store.stage();
+    drop(store);
+    fs::create_dir(&staging).unwrap();
+    let file = staging.join("keep");
+    fs::write(&file, b"pending").unwrap();
+    save_settings(&p, &Settings::default()).unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"pending");
+}
+
+/// 验证实际 DPAPI 往返、重复保存随机性、损坏拒绝和项目锁。
+#[test]
+#[cfg(windows)]
+fn protected_cdk() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let file = p.root.join(".maa-updater/credentials.dat");
+    let key = "private-dummy-cdk-for-local-tests";
+    assert!(credentials::load(&p.root).unwrap().is_none());
+    credentials::clear(&p.root).unwrap();
+    assert!(!p.root.join(".maa-updater").exists());
+    credentials::save(&p, key).unwrap();
+    let original = fs::read(&file).unwrap();
+    assert!(!original.windows(key.len()).any(|s| s == key.as_bytes()));
+    assert_eq!(credentials::load(&p.root).unwrap().unwrap().as_str(), key);
+    credentials::save(&p, key).unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    assert_ne!(
+        &original[..credentials::HEADER_LEN],
+        &bytes[..credentials::HEADER_LEN]
+    );
+    let store = Store::open(&p.root).unwrap();
+    assert!(credentials::save(&p, "private-other").is_err());
+    assert!(credentials::clear(&p.root).is_err());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    drop(store);
+    bytes[credentials::HEADER_LEN - 1] ^= 1;
+    fs::write(&file, bytes).unwrap();
+    assert!(credentials::load(&p.root).is_err());
+    credentials::clear(&p.root).unwrap();
+    assert!(!file.exists());
+}
+
+/// 缺省频道仍为正式版，恢复项目配置不改写更新器设置。
+#[test]
+fn settings_survive_rollback() {
+    use crate::provider::Channel;
+    let d = fixture();
+    let p = Project::load(d.path()).unwrap();
+    assert_eq!(load_settings(&p.root).unwrap().channel, Channel::Stable);
+    assert!(!p.root.join(STATE).exists());
+    upgrade(&p.root, 2, &|_| {}).unwrap();
+    let settings = Settings {
+        threads: 8,
+        ..Settings::default()
+    };
+    save_settings(&p, &settings).unwrap();
+    rollback::restore(&Project::load(d.path()).unwrap(), true).unwrap();
+    assert_eq!(load_settings(&p.root).unwrap().threads, 8);
+    for invalid in [
+        r#"{"threads":0}"#,
+        r#"{"proxy":"http://user:password@localhost"}"#,
+    ] {
+        fs::write(p.root.join(STATE).join("settings.json"), invalid).unwrap();
+        assert!(load_settings(&p.root).is_err());
+    }
+}

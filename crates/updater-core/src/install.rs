@@ -1,10 +1,12 @@
 //! 项目级互斥、备份和可重入的文件事务。
+#[cfg(windows)]
+pub mod credentials;
 #[cfg(test)]
 mod tests;
 use crate::{
     Error, Project, Result, download, package,
     project::linked,
-    provider::{Asset, Settings, Source},
+    provider::{Asset, Settings, Source, validate_proxy},
     version,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -92,14 +94,63 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         .map_err(|_| Error::new(8, "更新记录损坏，已保留现场"))
 }
 
-/// 在目标同目录同步内容，再一次重命名提交。
-fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+/// 在目标同目录同步内容，再一次重命名提交，失败时保留原文件。
+fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     regular(path)?;
     let mut file = NamedTempFile::new_in(path.parent().unwrap()).map_err(disk)?;
-    serde_json::to_writer(&mut file, value).map_err(|_| Error::new(8, "无法写入事务记录"))?;
+    write(file.as_file_mut())?;
     file.as_file().sync_all().map_err(disk)?;
     file.persist(path).map_err(|e| disk(e.error))?;
     Ok(())
+}
+
+/// 将更新记录或菜单设置序列化为 JSON。
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_atomic(path, |file| {
+        serde_json::to_writer(file, value).map_err(|_| Error::new(8, "无法写入事务记录"))
+    })
+}
+
+/// 只读加载本项目的菜单设置，不存在时不创建状态目录。
+pub fn load_settings(root: &Path) -> Result<Settings> {
+    let Some(state) = state_dir(root)? else {
+        return Ok(Settings::default());
+    };
+    let path = state.join("settings.json");
+    if !regular(&path)? {
+        return Ok(Settings::default());
+    }
+    let settings: Settings = read(&path).map_err(|_| Error::new(8, "无法读取 settings.json"))?;
+    if !(1..=32).contains(&settings.threads) {
+        return Err(Error::new(2, "settings.json 中的线程数应为 1～32"));
+    }
+    if let Some(url) = settings.proxy.as_deref().filter(|url| !url.is_empty()) {
+        validate_proxy(url)?;
+    }
+    Ok(settings)
+}
+
+/// 只获取项目锁，保存设置时不初始化安装事务或清理暂存目录。
+fn lock_state(root: &Path) -> Result<(PathBuf, File)> {
+    let state = root.join(STATE);
+    if state_dir(root)?.is_none() {
+        fs::create_dir(&state).map_err(disk)?;
+        File::create_new(state.join("v3.lock")).map_err(disk)?;
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(state.join("v3.lock"))
+        .map_err(disk)?;
+    lock.try_lock()
+        .map_err(|_| Error::new(8, "另一个更新器正在操作此项目"))?;
+    Ok((state, lock))
+}
+
+/// 设置与轮换备份并排存放，CDK 不属于 Settings。
+pub fn save_settings(p: &Project, settings: &Settings) -> Result<()> {
+    let (state, _lock) = lock_state(&p.root)?;
+    save(&state.join("settings.json"), settings)
 }
 
 /// 只清理已确认的缓存或已被新快照取代的备份。
@@ -168,18 +219,7 @@ impl Store {
     /// 不等锁，批处理和交互入口共享同一把目录锁。
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize().map_err(disk)?;
-        let state = root.join(STATE);
-        if state_dir(&root)?.is_none() {
-            fs::create_dir(&state).map_err(disk)?;
-            File::create_new(state.join("v3.lock")).map_err(disk)?;
-        }
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .open(state.join("v3.lock"))
-            .map_err(disk)?;
-        lock.try_lock()
-            .map_err(|_| Error::new(8, "另一个更新器正在操作此项目"))?;
+        let (state, lock) = lock_state(&root)?;
         let store = Self {
             root,
             state,
