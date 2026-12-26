@@ -1,5 +1,7 @@
 # MaaAshArms 临时更新器
 
+本分支提供 MaaAshArms 专用版。通用 MaaPiCli 更新器请见 [MPCUA 主分支](https://github.com/NEANC/MPCUA/tree/master)。
+
 在 [MaaAshArms](https://github.com/melancholyFishAndWater/MaaAshArms) 内置更新不可用时，使用本分支的 `MaaAshArmsUpdater.exe` 更新 **Windows x64 桌面版**，包括客户端、MaaFramework、Python 运行时和任务资源。运行更新器无需安装 Rust 或 Python。
 
 ## 使用
