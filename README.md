@@ -77,6 +77,10 @@ cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-推送与工作区版本一致的 `v1.*` 标签时，GitHub Actions 会构建 Windows x64 程序并发布 EXE 和 SHA-256 校验文件。
+## 构建与发布
+
+[构建并发布](.github/workflows/Releases.yml) 在 `master` 上检查 Rust 格式、运行 Clippy 和测试，并构建 Windows x64 程序。普通推送和手动运行只生成构建产物和摘要预览。
+
+发布通用版时，标签须与 `MaaUpdater.exe --version` 一致，例如 `v1.0.0`。推送 `v1.*` 标签后，工作流会按[提交类型](.github/cliff.toml)生成分组更新日志，附上程序和 SHA-256 校验文件的下载链接。带预发布后缀的标签将生成预发布版本。
 
 本项目采用 [MIT 许可证](./LICENSE)。
