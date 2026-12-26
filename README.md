@@ -6,7 +6,19 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 
 ## 快速开始
 
-把 `MaaUpdater.exe` 放到与 `interface.json`、`MaaPiCli.exe` 相同的目录，退出正在使用文件的客户端，双击更新器。启动只做本地识别，不联网。菜单可检查更新、指定版本、回滚、设置本次更新、管理 MirrorChyan 和查看项目信息。用 `0` 返回或退出。
+将 `MaaUpdater.exe` 放在 `interface.json` 和 `MaaPiCli.exe` 旁边，M9A 使用 `M9A.exe`。双击后自动检查新版本，安装前请先退出项目客户端。找不到项目时，窗口会给出放置说明，按键后退出。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `U` / `1` | 执行更新 / 查看更新摘要。摘要页只读，可查看完整日志 |
+| `2` / `3` | 浏览 GitHub 发行版或输入标签 / 从本地备份回滚 |
+| `4` / `6` / `7` | 设置 GitHub 代理 / 选择更新频道 / 设置 GitHub 下载线程数 |
+| `5` / `C` / `X` | 配置或更换 CDK / 查询状态 / 清除本项目的 CDK，仅在项目支持镜像时启用 |
+| `8` / `R` / `0` | 查看项目信息 / 恢复默认设置 / 返回或退出 |
+
+切换页面会清屏，结果页按任意键返回。菜单将设置自动保存到项目下的 `.maa-updater/settings.json`。重置设置不会清除 CDK 和备份。回滚项目配置也不会改变更新器设置。
+
+一次性子命令独立使用参数和环境变量，不读取菜单设置或凭据管理器。只想查看本地信息时可运行 `info`。
 
 ```powershell
 .\MaaUpdater.exe info
@@ -28,15 +40,26 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 - 标准项目使用 PI 的 `github` 仓库。项目 ID 为 `m9a`、仓库为 `MAA1999/M9A` 或 `MAA1999/m9a-cli` 且入口为 `M9A.exe` 时，使用 [M9A PiCLI 发行仓库](https://github.com/MAA1999/m9a-cli/releases)。[主项目的镜像发布流程](https://github.com/MAA1999/M9A/blob/main/.github/workflows/mirrorchyan.yml) 尚未确认独立 PiCLI 资源，禁用该项目的镜像。
 - 默认 `stable`。选 `beta` 可使用正式版、Beta 和 RC，`alpha` 接受全部可识别预发布。普通检查不会自动降级。`--tag`、`--asset` 只使用 GitHub，和显式 `--source mirrorchyan` 互斥。多个候选包须手动选择或通过完整文件名指定。
 - 只安装 Windows x64 整包 ZIP。包根目录应包含项目声明和对应客户端。GitHub 优先采用资产的 `digest`，缺失时查找发布说明同一行精确对应文件名的 SHA-256。缺少有效摘要可查看，禁止安装。安装前核对摘要、路径、项目 ID、目标版本、客户端与 PE 架构。
-- GitHub 默认使用 4 个下载线程，可设置 `-t 1` 至 `-t 32`。服务器不支持分段时使用完整响应。发布页连接失败时通过 [GitHub 资产接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 请求同一资产，继续核对原 SHA-256。默认跟随系统环境，`--proxy http://127.0.0.1:7890` 可手动指定代理，地址中不能携带凭据。`--no-proxy` 直连。
+- GitHub 默认使用 4 个下载线程，可设置 `-t 1` 至 `-t 32`。服务器不支持分段时使用完整响应。发布页连接失败时通过 [GitHub 资产接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 请求同一资产，继续核对原 SHA-256。GitHub 查询及下载默认跟随系统环境。`--proxy http://127.0.0.1:7890` 或 `--proxy socks5://127.0.0.1:10809` 可手动指定无凭据的代理地址。`--no-proxy` 禁用 GitHub 代理。代理设置不影响 MirrorChyan。
 
 ## MirrorChyan 与 GitHub
 
 标准项目需在 PI 中明确声明 `mirrorchyan_multiplatform`，并使用标明客户端的专用 RID，例如 `Example-PiCLI` 或 `Example_MaaPiCli`。以连字符、下划线或点分隔的 PiCLI 或 MaaPiCli 标识不区分大小写。未确认用途的通用 RID 在自动模式下走 GitHub。
 
-默认 `auto` 优先用空 CDK 检测可用的镜像，未配置或检测失败时查询 GitHub。确定有更新并授权安装后才申请镜像链接，只有一个下载连接。若缺少 CDK 或授权失败，只回退到 GitHub 同一版本。明确指定来源时直接报告错误。整包校验失败时停止安装。
+主菜单的「MirrorChyan 状态」显示项目是否满足本地接入条件。「可用」只说明入口、RID 和平台声明匹配。网络查询结果见「最新版本」，凭据验证结果见「CDK 状态」。
 
-在菜单中隐藏输入 CDK，或为进程设置 `MAA_UPDATER_MIRRORCHYAN_CDK`，兼容旧变量 `M9A_UPDATE_ASSISTANT_MIRRORCHYAN_CDK`。交互输入优先，新变量次之。清除后本次运行不再读取环境变量。不接受明文 CDK 参数，不保存 CDK 和签名链接。手动查询有效期可能消耗一次下载额度。
+- 菜单启动时，有 CDK 就携带本地版本和 CDK 查询一次，无 CDK 则匿名查询。授权请求失败后，先匿名重查镜像，再按需回退 GitHub。未启用镜像的项目直接查询 GitHub。命令行 `check` 始终匿名。
+- **启动查询可能消耗下载额度。** 有新版时，菜单可在本次运行中复用同一响应的有效整包地址。收到增量包时，主线只展示版本信息，执行更新时另行请求同版本整包，可能再次扣次。镜像下载仅使用一个连接。详见 [MirrorChyan 接入文档](https://github.com/MirrorChyan/docs/blob/main/Integration.md)。
+- 自动模式没有可用 CDK 或授权失败时，按已选标签匹配 GitHub 整包。显式指定来源时直接报告错误。整包校验失败立即停止。
+
+### CDK 的验证和保存
+
+按 `5` 输入 CDK，星号和计数显示输入进度。支持方向键、退格、Delete 和 Esc。回车后先匿名获取最新标签，再带 CDK 按该标签查询。`C` 和 `cdk check` 采用同样的查询方式。若两次请求之间恰逢发版，仍可能返回下载地址并扣次。接口没有提供有效期时显示「未知」。验证失败或已过期时保留原凭据。
+
+Windows 菜单会把通过验证的手动输入用 AES-256-GCM 加密，随机密钥由当前用户的 [DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护。密文和受保护的密钥一起写入 [Windows 凭据管理器](https://learn.microsoft.com/windows/win32/api/wincred/nf-wincred-credwritew)，目标名称以 `MaaUpdater/MirrorChyan/v1/` 开头，按安装目录、项目 ID 和 RID 区分。项目目录不存放 CDK 或签名链接。保存失败时菜单会提示，验证成功的新值仍可在本次运行中使用。
+
+- 迁移或删除项目之前，可按 `X` 清除本项目的凭据。移动安装目录或更换 Windows 用户后需要重新配置。此方案不能防止当前 Windows 用户权限下的恶意程序读取凭据。
+- `MAA_UPDATER_MIRRORCHYAN_CDK` 临时覆盖已保存的值，也兼容旧变量 `M9A_UPDATE_ASSISTANT_MIRRORCHYAN_CDK`。环境变量和子命令输入不会自动保存。按 `X` 会同时清除会话和本项目保存的值，外部环境变量仍由调用者管理。
 
 | 接口反馈 | 处理方式 |
 | --- | --- |
@@ -50,7 +73,7 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 
 ## 安装与恢复
 
-首次实际安装在项目下创建 `.maa-updater/`。预留下载、解压和备份空间。首次保留发行包之外的文件，此后通过 `manifest.json` 只移除清单内未被修改的过期文件。整包中的 `config/` 不覆盖本地配置。包内有 `MaaUpdater.exe` 时更新项目内的副本，未随包提供时保留现有副本。用 `--project` 操作其他项目不会更新外部副本。
+首次保存设置或安装时，会在项目下创建 `.maa-updater/`。预留下载、解压和备份空间。首次保留发行包之外的文件，此后通过 `manifest.json` 只移除清单内未被修改的过期文件。整包中的 `config/` 不覆盖本地配置。包内有 `MaaUpdater.exe` 时更新项目内的副本，未随包提供时保留现有副本。用 `--project` 操作其他项目不会更新外部副本。
 
 更新前保存将被修改的文件和配置。安装失败回放快照，异常中断后下次启动优先处理 `transaction.json`。请保留 `staging/` 和 `backup/`，退出占用程序后重试。离线回滚默认保留当前配置，`--restore-config` 会恢复备份时整份配置并移除之后新增的配置文件。每次成功操作只保留操作前的一版，不能替代长期备份。
 
