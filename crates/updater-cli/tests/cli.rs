@@ -142,7 +142,7 @@ fn bundled_menu() {
     assert!(!text.contains("更新来源") && !text.contains("整包更新"));
     assert!(!text.contains("127.0.0.1:31088"));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
-    let mut expected = String::from("MaaAshArmsUpdater v1.2.0");
+    let mut expected = format!("MaaAshArmsUpdater v{}", env!("CARGO_PKG_VERSION"));
     if let Ok(git) = Command::new("git")
         .args(["log", "-1", "--format=%h", "--abbrev=7"])
         .output()

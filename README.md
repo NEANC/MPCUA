@@ -100,7 +100,7 @@
 
 使用 Windows x64 的稳定版 Rust 和对应的链接工具。构建产物为 `target/release/MaaAshArmsUpdater.exe`。
 
-主菜单和 `MaaAshArmsUpdater.exe --version` 都显示更新器版本。构建时从 Git 读取当前提交短哈希，格式为 `v1.2.0 <提交短哈希>`。无法读取 Git 提交时只显示基础版本。运行时无需安装 Git。
+主菜单和 `MaaAshArmsUpdater.exe --version` 都显示更新器版本。构建时从 Git 读取当前提交短哈希，格式为 `v1.3.0 <提交短哈希>`。无法读取 Git 提交时只显示基础版本。运行时无需安装 Git。
 
 ```powershell
 cargo fmt --all --check
