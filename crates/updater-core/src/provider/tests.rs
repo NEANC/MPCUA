@@ -268,6 +268,17 @@ fn github_proxy_routing() {
     assert!(warnings.is_empty());
 }
 
+/// 终端按窗口高度翻页，命令行子命令仍使用原来的每页 30 条。
+#[test]
+fn menu_page_size() {
+    let (api, requests) = server(vec![(200, "", json!([])), (200, "", json!([]))]);
+    api.versions_with_limit(&demo(), 2, 8).unwrap();
+    api.versions(&demo(), 1).unwrap();
+    let requests = requests.lock().unwrap();
+    assert!(requests[0].contains("per_page=8&page=2 "));
+    assert!(requests[1].contains("per_page=30&page=1 "));
+}
+
 /// 大量 Alpha 记录挤满第一页时，Beta 检测仍应找到后续页的可用版本。
 #[test]
 fn release_after_first_page() {

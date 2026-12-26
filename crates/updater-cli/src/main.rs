@@ -161,7 +161,8 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
             let provider = Provider::new(&Default::default())?;
             Mode::command(machine, yes).confirm("按 MirrorChyan 最新版本查询 CDK 状态，继续吗")?;
             if key.is_empty() && !machine && !yes {
-                key = menu::read_key()?
+                key = menu::read_key()?;
+                println!("已接收 CDK（{} 个字符）", key.chars().count());
             }
             let until = provider.check_cdk(&p, Channel::default(), &key)?;
             let (status, detail) = cdk_expiry(until);

@@ -66,7 +66,7 @@
 
 “MirrorChyan 状态”显示“可用”表示本地 `interface.json` 声明了 `mirrorchyan_rid: "MaaAshArms"` 和 `mirrorchyan_multiplatform: true`。这项判断只读取项目配置。网络请求结果请看“最新版本”和检查提示，凭据是否有效请看“CDK 状态”。
 
-按 `5` 输入或粘贴 CDK，输入内容以星号显示。左右方向键移动光标，退格键删除前一个字符，`Delete` 删除光标处的字符，在末尾也能删除最后一个字符。按 `Esc` 或留空回车取消。
+按 `5` 输入或粘贴 CDK，输入内容以星号显示，括号中实时显示总字符数。左右方向键移动光标，退格键删除前一个字符，`Delete` 删除光标处的字符，在末尾也能删除最后一个字符。按 `Esc` 或留空回车取消。
 
 回车后自动查询并单独显示本次输入的字符数、CDK 状态、有效期和保存结果。按任意键返回。新 CDK 无效、已过期或查询失败时，主菜单仍使用原凭据、有效期和已取得的下载链接。首次配置失败则保持“未设置”。错误码见 [MirrorChyan 文档](https://github.com/MirrorChyan/docs/blob/main/ErrorCode.md)。
 

@@ -174,6 +174,19 @@ impl Session {
             self.cdk = CdkStatus::Failed(e.message.clone());
         }
         let r = resolved?;
+        let select_package = !mode.yes && name.is_none() && r.assets.len() > 1;
+        if !mode.command {
+            if select_package {
+                menu::page("选择发行包");
+                println!(
+                    "  目标版本    {}\n  更新来源    {}\n",
+                    r.tag,
+                    source(r.source)
+                );
+            } else {
+                menu::page("确认安装");
+            }
+        }
         if !mode.machine {
             print_warnings(&warnings)
         }
@@ -182,10 +195,10 @@ impl Session {
                 eprintln!("本次 CDK 未保存，按 C 重新查询后可重试。{e}");
             }
             if !mode.machine {
-                println!("CDK 有效期    {}", cdk_expiry(r.expires).1)
+                println!("  CDK 有效期  {}", cdk_expiry(r.expires).1)
             }
         }
-        let chosen = if !mode.yes && name.is_none() && r.assets.len() > 1 {
+        let chosen = if select_package {
             for (i, a) in r.assets.iter().enumerate() {
                 println!(
                     "  [{}] {}    {}",
@@ -198,9 +211,17 @@ impl Session {
                     }
                 )
             }
-            let n = mode.prompt("请选择发行包，0 返回")?;
+            let n = mode.prompt(if mode.command {
+                "请选择发行包，0 返回"
+            } else {
+                "\n  [0] 返回\n\n  请选择发行包"
+            })?;
             if n == "0" {
-                return Err(Error::new(130, "操作已取消"));
+                return if mode.command {
+                    Err(Error::new(130, "操作已取消"))
+                } else {
+                    Ok(())
+                };
             }
             let a = n
                 .parse::<usize>()
@@ -208,6 +229,9 @@ impl Session {
                 .and_then(|i| i.checked_sub(1))
                 .and_then(|i| r.assets.get(i))
                 .ok_or_else(|| Error::new(5, "无效的候选编号"))?;
+            if !mode.command {
+                menu::page("确认安装");
+            }
             r.select(Some(&a.name))?
         } else {
             r.select(name)?
@@ -238,11 +262,18 @@ impl Session {
             );
         }
         mode.confirm(&format!(
-            "确认{} {} → {}",
+            "  确认{} {} → {}",
             if downgrade { "降级" } else { "更新" },
             p.current_version,
             r.tag
         ))?;
+        if !mode.command {
+            menu::page("正在更新");
+            println!(
+                "  更新版本    {} → {}\n  发行包      {}\n",
+                p.current_version, r.tag, chosen.name
+            );
+        }
         let progress = progress(chosen.size, mode.machine);
         let signed_mirror_link = r.source == Source::Mirrorchyan && !r.assets.is_empty();
         if let Err(e) = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress) {
@@ -285,13 +316,26 @@ pub fn restore(p: &Project, config: bool, mode: Mode) -> Result<()> {
     } else {
         "保留当前配置"
     };
-    mode.confirm(&format!(
-        "确认在 {} 回滚 {} → {}，并{}",
-        directory(p),
-        p.current_version,
-        backup.version,
-        action
-    ))?;
+    if mode.command {
+        mode.confirm(&format!(
+            "确认在 {} 回滚 {} → {}，并{}",
+            directory(p),
+            p.current_version,
+            backup.version,
+            action
+        ))?;
+    } else {
+        menu::page("确认回滚");
+        println!(
+            "  项目目录    {}\n  当前版本    {}\n  备份版本    {}\n  配置处理    {action}\n",
+            directory(p),
+            p.current_version,
+            backup.version
+        );
+        mode.confirm("  确认回滚")?;
+        menu::page("正在回滚");
+        println!("  回滚版本    {} → {}", p.current_version, backup.version);
+    }
     rollback::restore(p, config)?;
     let actual = Project::load(&p.root)?;
     if mode.machine {

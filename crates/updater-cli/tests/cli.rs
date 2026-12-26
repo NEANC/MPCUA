@@ -215,8 +215,42 @@ fn return_to_menu() {
     assert_eq!(out.matches("[1] 更新摘要").count(), 5);
     assert_eq!(out.matches("正在检查更新").count(), 1);
     assert!(out.contains("项目 ID") && out.contains("输入无凭据的代理地址"));
+    for (title, current, action) in [
+        ("GitHub 代理", "当前代理    跟随系统环境", "[2] 直连"),
+        ("更新频道", "当前频道    Beta", "[3] Alpha"),
+        ("下载线程", "当前线程数  4", "1～32"),
+    ] {
+        let heading = format!("MaaAshArmsUpdater {}  ·  {title}", env!("UPDATER_VERSION"));
+        let (_, next) = out
+            .split_once(&heading)
+            .unwrap_or_else(|| panic!("缺少 {title} 标题"));
+        let (page, _) = next.split_once("·  灰烬战线小助手更新器").unwrap();
+        assert!(
+            page.contains(current) && page.contains(action) && page.contains("[0] 返回"),
+            "{page}"
+        );
+    }
     assert!(!out.contains('\x1b'));
     assert!(!dir.path().join(".maa-updater").exists());
+}
+
+/// 只浏览回滚选项不执行还原，重置后展示实际默认值。
+#[test]
+fn rollback_and_reset_pages() {
+    let dir = menu_fixture();
+    let backup = dir.path().join(".maa-updater/backup");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(dir.path().join(".maa-updater/v3.lock"), "").unwrap();
+    let record = backup.join("record.json");
+    let original =
+        r#"{"project":"MaaAshArms","version":"v1","created":1,"manifest":{},"files":{}}"#;
+    fs::write(&record, original).unwrap();
+    let (out, err) = run_menu(&dir, b"3\n0\nr\n0\n", "");
+    assert!(err.is_empty(), "{err}");
+    assert!(out.contains("·  回滚版本") && out.contains("备份版本    v1"));
+    assert!(out.contains("[2] 回滚程序及备份时的配置"));
+    assert!(out.contains("·  重置设置") && out.contains("已恢复默认设置"));
+    assert_eq!(fs::read_to_string(record).unwrap(), original);
 }
 
 /// 重定向菜单的失败信息保留原 stderr，下一条菜单输入照常处理。

@@ -229,7 +229,17 @@ impl Provider {
 
     /// 手动浏览每页最多显示 30 条记录。
     pub fn versions(&self, p: &Project, page: u32) -> Result<Vec<Release>> {
-        Ok(self.github_page(p, page, 30)?.0)
+        self.versions_with_limit(p, page, 30)
+    }
+
+    /// 菜单按终端高度请求整页，前后翻页使用同一页长。
+    pub fn versions_with_limit(
+        &self,
+        p: &Project,
+        page: u32,
+        limit: usize,
+    ) -> Result<Vec<Release>> {
+        Ok(self.github_page(p, page, limit.clamp(1, 30))?.0)
     }
 
     /// 正式频道优先使用 latest，预发布频道按版本优先级跨页比较。

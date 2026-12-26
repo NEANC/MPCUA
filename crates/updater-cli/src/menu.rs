@@ -86,13 +86,15 @@ fn read_masked() -> io::Result<Zeroizing<String>> {
             }
             key => edit_key(&mut value, &mut cursor, key),
         }
-        let limit =
-            usize::from(term.size().1).saturating_sub(console::measure_text_width(prompt) + 2);
+        // 给计数和清除上一帧尾部的两个空格留位置，长 CDK 仍能核对完整长度。
+        let count = format!("  ({})", value.len());
+        let limit = usize::from(term.size().1)
+            .saturating_sub(console::measure_text_width(prompt) + count.len() + 3);
         let stars = value.len().min(limit);
-        let back = stars - cursor.min(stars) + 1;
+        let back = (value.len() - cursor).min(stars) + count.len() + 2;
         write!(
             out,
-            "\r{prompt}{} {}",
+            "\r{prompt}{}{count}  {}",
             "*".repeat(stars),
             "\x08".repeat(back)
         )?;
@@ -112,7 +114,6 @@ pub fn read_key() -> Result<Zeroizing<String>> {
     if key.is_empty() {
         return Err(Error::new(130, "已取消输入"));
     }
-    println!("  已接收 CDK（{} 个字符）", key.chars().count());
     Ok(key.to_owned().into())
 }
 
@@ -184,9 +185,22 @@ pub fn heading(title: &str) -> String {
     format!("  MaaAshArmsUpdater {}  ·  {title}", crate::VERSION)
 }
 
+/// 仅交互窗口需要根据可见行数压缩留白。
+fn terminal_rows() -> Option<u16> {
+    if interactive() {
+        console::Term::stdout().size_checked().map(|(rows, _)| rows)
+    } else {
+        None
+    }
+}
+
 /// 子菜单、确认页和结果页共用带构建版本的页眉。
 pub fn page(title: &str) {
-    println!("\n{}\n", heading(title));
+    if terminal_rows().is_some_and(|rows| rows < 30) {
+        println!("{}", heading(title));
+    } else {
+        println!("\n{}\n", heading(title));
+    }
 }
 
 /// 复用启动失败页的按键判断，管道和脚本无需输入额外字符。
@@ -266,12 +280,30 @@ fn channel(c: Channel) -> &'static str {
     }
 }
 
+/// 主菜单和设置页只显示代理模式，避免回显用户填写的地址。
+fn proxy_mode(s: &Settings) -> &'static str {
+    match s.proxy.as_deref() {
+        None => "跟随系统环境",
+        Some("") => "直连",
+        Some(_) => "手动指定",
+    }
+}
+
 /// 从主界面直接修改单项设置，取消或输入错误时保留原值。
 fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
     match choice {
         "4" => {
-            println!("GitHub 代理示例  http://127.0.0.1:10809 或 socks5://127.0.0.1:10809");
-            let input = submenu("输入无凭据的代理地址，或 [1] 跟随系统环境  [2] 直连  [0] 返回")?;
+            page("GitHub 代理");
+            println!(
+                "  当前代理    {}\n  适用范围    GitHub 版本查询和发行包下载",
+                proxy_mode(s)
+            );
+            println!("\n  可直接输入无凭据的代理地址，端口请按实际设置填写。");
+            println!(
+                "  HTTP 示例     http://127.0.0.1:10809\n  SOCKS5 示例   socks5://127.0.0.1:10809"
+            );
+            println!("\n  [1] 跟随系统环境    [2] 直连    [0] 返回\n");
+            let input = submenu("  请输入地址或编号")?;
             s.proxy = match input.as_str() {
                 "0" | "" => return Ok(()),
                 "1" => None,
@@ -283,23 +315,46 @@ fn setting(p: &Project, choice: &str, s: &mut Settings) -> Result<()> {
             };
         }
         "6" => {
-            s.channel = match submenu("[1] 正式版  [2] Beta  [3] Alpha  [0] 返回")?.as_str() {
+            page("更新频道");
+            println!("  当前频道    {}\n", channel(s.channel));
+            println!(
+                "  [1] 正式版    仅正式发布\n  [2] Beta      正式版、Beta 和 RC\n  [3] Alpha     包含所有预发布版本\n  [0] 返回\n"
+            );
+            s.channel = match submenu("  请选择频道")?.as_str() {
                 "1" => Channel::Stable,
                 "2" => Channel::Beta,
                 "3" => Channel::Alpha,
                 _ => return Ok(()),
             }
         }
-        "7" => match submenu("GitHub 下载线程 1～32，0 返回")?.parse::<u8>() {
-            Ok(n @ 1..=32) => s.threads = n,
-            Ok(0) => return Ok(()),
-            _ => return Err(Error::new(2, "请填写 1～32 之间的整数")),
-        },
+        "7" => {
+            page("下载线程");
+            println!(
+                "  当前线程数  {}\n  适用范围    GitHub 发行包下载",
+                s.threads
+            );
+            println!("\n  请输入 1～32 之间的整数。\n  [0] 返回\n");
+            match submenu("  请输入线程数")?.parse::<u8>() {
+                Ok(n @ 1..=32) => s.threads = n,
+                Ok(0) => return Ok(()),
+                _ => return Err(Error::new(2, "请填写 1～32 之间的整数")),
+            }
+        }
         "r" => *s = Settings::default(),
         _ => return Err(Error::new(2, "请输入菜单编号或快捷键")),
     }
     if let Err(e) = install::save_settings(p, s) {
         result_page("设置未保存", || eprintln!("设置仅本次运行有效。{e}"));
+    } else if choice == "r" {
+        result_page("重置设置", || {
+            println!("  已恢复默认设置，CDK 和备份保持不变。\n");
+            println!(
+                "  GitHub 代理   {}\n  更新频道      {}\n  下载线程      {}",
+                proxy_mode(s),
+                channel(s.channel),
+                s.threads
+            );
+        });
     }
     Ok(())
 }
@@ -340,12 +395,16 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
         println!("  回车后按 MirrorChyan 最新版本查询 CDK 状态。");
         #[cfg(windows)]
         println!("  验证通过后自动加密保存，验证失败保留原凭据。");
-        println!("\n  支持粘贴，按 ← / → 移动光标，按退格或 Delete 删除。");
+        println!("\n  支持粘贴，括号内为输入字符数。");
+        println!("  按 ← / → 移动光标，按退格或 Delete 删除。");
         let key = match read_key() {
             Ok(key) => key,
             Err(e) if e.code == 130 => return Ok(false),
             Err(e) => return Err(e),
         };
+        clear_screen();
+        page("验证 CDK");
+        println!("  已接收 CDK（{} 个字符）", key.chars().count());
         Some(Session {
             key,
             storage: CdkStorage::Entered,
@@ -412,7 +471,9 @@ fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
             format!("本次 CDK 已清空，但本机凭据未删除，下次可能重新加载。{e}"),
         )
     })?;
-    result_page("清除 CDK", || println!("已清除 CDK。"));
+    result_page("清除 CDK", || {
+        println!("  已清除 CDK。设置和备份保持不变。")
+    });
     Ok(())
 }
 
@@ -426,11 +487,12 @@ fn rollback_menu(p: &Project) -> Result<()> {
                 .to_string()
         })
         .unwrap_or_default();
+    page("回滚版本");
     println!(
-        "\n  当前版本    {}\n  备份版本    {}\n  备份时间    {time}\n\n  [1] 回滚程序，保留当前配置\n  [2] 回滚程序及备份时的配置\n  [0] 返回",
+        "  当前版本    {}\n  备份版本    {}\n  备份时间    {time}\n\n  [1] 回滚程序，保留当前配置\n  [2] 回滚程序及备份时的配置\n  [0] 返回\n",
         p.current_version, backup.version
     );
-    match submenu("请选择操作")?.as_str() {
+    match submenu("  请选择回滚方式")?.as_str() {
         "1" => actions::restore(p, false, Mode::default()),
         "2" => actions::restore(p, true, Mode::default()),
         _ => Ok(()),
@@ -486,25 +548,41 @@ fn cdk_autosave() {
 
 /// 浏览 GitHub 的整页发行记录，允许直接输入标签。
 fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
-    let mut page = 1;
+    // 打开列表时固定页长，避免调整窗口后翻页跳过记录。
+    let limit = terminal_rows().map_or(30, |rows| usize::from(rows.saturating_sub(10)));
+    let mut number = 1;
     loop {
-        let rows = provider.versions(p, page)?;
+        let rows = provider.versions_with_limit(p, number, limit)?;
         loop {
-            println!("\n  第 {page} 页    版本                      类型    状态");
-            versions(p, &rows, page);
-            let input = submenu("[N] 下一页  [P] 上一页  [T] 手动输入版本号  [0] 返回")?;
+            page("指定版本");
+            println!(
+                "  当前版本    {}    GitHub 全量更新    第 {number} 页",
+                p.current_version
+            );
+            println!("\n  序号  版本                      类型    状态");
+            versions(p, &rows, number);
+            println!("\n  [N] 下一页    [P] 上一页    [T] 手动输入版本号    [0] 返回\n");
+            let input = submenu("  请输入版本序号或快捷键")?;
             match input.to_ascii_lowercase().as_str() {
                 "n" if !rows.is_empty() => {
-                    page += 1;
+                    number += 1;
                     break;
                 }
-                "p" if page > 1 => {
-                    page -= 1;
+                "p" if number > 1 => {
+                    number -= 1;
                     break;
                 }
                 "t" => {
-                    let tag = submenu("请输入版本号，0 返回")?;
-                    if tag != "0" {
+                    page("手动输入版本号");
+                    println!(
+                        "  当前版本    {}\n  版本来源    GitHub 全量包",
+                        p.current_version
+                    );
+                    println!(
+                        "\n  请输入完整发布标签，例如 v1.0.0-beta.110。\n  [0] 返回版本列表\n"
+                    );
+                    let tag = submenu("  请输入版本号")?;
+                    if tag != "0" && !tag.is_empty() {
                         return provider.by_tag(p, &tag).map(Some);
                     }
                 }
@@ -736,23 +814,26 @@ fn late_startup_cdk_status_preserves_manual_result() {
     assert!(!session.authorization_failed);
 }
 
-/// 显示所选发布的完整日志，保留版本号以便清屏后识别。
-fn full_notes(r: &Release) {
-    println!("\n{}\n\n  版本    {}\n", heading("完整更新日志"), r.tag);
+/// 完整日志只接受返回操作，退出后清屏，交由来源页重新渲染。
+fn full_notes(r: &Release) -> Result<()> {
+    page("完整更新日志");
+    println!("  版本    {}\n", r.tag);
     if r.notes.is_empty() {
         println!("此版本没有更新日志");
     } else {
         println!("{}", r.notes);
     }
+    return_from_view()?;
+    clear_screen();
+    Ok(())
 }
 
 /// 摘要只提供日志和返回，不触发选包或安装。
 fn update_summary(p: &Project, settings: &Settings, r: &Release) -> Result<()> {
-    println!("\n{}", heading("更新摘要"));
+    page("更新摘要");
     actions::checked(p, settings, r, &[], false)?;
-    if submenu("[2] 查看完整更新日志  [0] 返回")? == "2" {
-        full_notes(r);
-        return_from_view()?;
+    if submenu("  [2] 查看完整更新日志    [0] 返回")? == "2" {
+        full_notes(r)?;
     }
     Ok(())
 }
@@ -775,12 +856,13 @@ fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Resul
         let Some(r) = choose_version(&provider, p)? else {
             return Ok(());
         };
-        preview(p, &r);
         loop {
-            match submenu("[1] 下载并安装  [2] 查看完整更新日志  [0] 返回")?.as_str()
+            page("指定版本详情");
+            preview(p, &r);
+            match submenu("  [1] 下载并安装    [2] 查看完整更新日志    [0] 返回")?.as_str()
             {
                 "1" => break,
-                "2" => full_notes(&r),
+                "2" => full_notes(&r)?,
                 "0" => return Ok(()),
                 _ => result_page("指定版本", || println!("请输入菜单编号。")),
             }
@@ -830,17 +912,10 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             Ok(None) => "无".into(),
             Err(e) => e.message,
         };
-        let proxy = match s.proxy.as_deref() {
-            None => "跟随系统环境",
-            Some("") => "直连",
-            Some(_) => "手动指定",
-        };
+        let proxy = proxy_mode(s);
         let cdk_action = cdk_action(&session);
         // 小窗口里合并短行，给回车留一行，避免旧版控制台把菜单顶部推入历史。
-        let compact = interactive()
-            && console::Term::stdout()
-                .size_checked()
-                .is_some_and(|(rows, _)| rows < 30);
+        let compact = terminal_rows().is_some_and(|rows| rows < 30);
         let (gap, next) = if compact { ("", "  ") } else { ("\n", "\n") };
         clear_screen();
         println!(
@@ -901,7 +976,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             "5" | "c" => cdk(&p, &mut session, choice == "5").map(|changed| cdk_changed = changed),
             "x" => clear_cdk(&p, &mut session),
             "8" => {
-                println!("\n{}\n", heading("项目信息"));
+                page("项目信息");
                 info(&p);
                 return_from_view()
             }

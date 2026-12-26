@@ -47,7 +47,7 @@ fn summary_lines() {
 /// 显示目标版本、下载信息和短更新日志。
 pub fn preview(p: &Project, r: &Release) {
     println!(
-        "\n  当前版本    {}\n  目标版本    {}\n  版本来源    {}",
+        "  当前版本    {}\n  目标版本    {}\n  版本来源    {}",
         p.current_version,
         r.tag,
         source(r.source)
@@ -69,7 +69,7 @@ pub fn preview(p: &Project, r: &Release) {
     }
     let summary = short_notes(&r.notes);
     if !summary.is_empty() {
-        println!("\n更新日志\n{summary}")
+        println!("\n  更新日志\n{summary}\n")
     }
 }
 
