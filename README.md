@@ -1,6 +1,8 @@
-# MaaUpdater v1.0.0
+# MPCUA（MaaPiCli Update Assistant）
 
-MaaFramework / MaaPiCli 项目的 Windows x86_64 外部更新器。Rust 单文件程序，一次管理一个目录。无需 Python、管理员权限或 `config.ini`，项目目录需可写。
+MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外部更新器。它由 Rust 编写，单文件运行，一次管理一个目录。无需 Python、管理员权限或 `config.ini`，项目目录需可写。
+
+需要更新 MaaAshArms 桌面版时，请使用 [Temporary/MaaAshArms 分支的专用更新器](https://github.com/NEANC/MPCUA/tree/Temporary/MaaAshArms)。
 
 ## 快速开始
 

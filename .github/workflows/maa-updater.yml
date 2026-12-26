@@ -32,7 +32,7 @@ jobs:
           $exe = 'target/x86_64-pc-windows-msvc/release/MaaUpdater.exe'
           $version = & $exe --version
           if ($LASTEXITCODE -or !$version) { throw '更新器启动失败' }
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $version -cne "MaaUpdater $($env:GITHUB_REF_NAME.Substring(1))") {
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $version -cne "MaaUpdater $env:GITHUB_REF_NAME") {
             throw '标签与工作区版本不一致'
           }
           "$((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash)  MaaUpdater.exe" | Set-Content -Encoding ascii "$exe.sha256"

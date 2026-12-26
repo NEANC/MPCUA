@@ -8,7 +8,7 @@ use updater_core::{
 #[derive(Parser)]
 #[command(
     name = "MaaUpdater",
-    version,
+    version = concat!("v", env!("CARGO_PKG_VERSION")),
     about = "MaaFramework 项目更新器 · 无参数进入常驻菜单"
 )]
 pub struct Args {

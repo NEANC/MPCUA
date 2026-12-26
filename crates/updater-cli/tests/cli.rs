@@ -81,7 +81,9 @@ fn bundled_menu() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
+    let expected = concat!("MaaUpdater v", env!("CARGO_PKG_VERSION"));
     for word in [
+        expected,
         "Sample",
         "Beta",
         "[1] 检查更新",
@@ -95,10 +97,7 @@ fn bundled_menu() {
     }
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     let version = Command::new(exe).arg("--version").output().unwrap();
-    assert_eq!(
-        String::from_utf8(version.stdout).unwrap().trim(),
-        "MaaUpdater 1.0.0"
-    );
+    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), expected);
 }
 
 /// 未配置镜像时明确返回来源错误，额度查询必须先得到授权。
