@@ -9,11 +9,7 @@ use args::{Args, Cdk, Command};
 use clap::Parser;
 use output::*;
 use serde_json::json;
-use std::{
-    env,
-    io::{self, IsTerminal},
-    process::ExitCode,
-};
+use std::{env, process::ExitCode};
 use updater_core::{
     Error, Project, Result, install,
     provider::{Channel, Provider, Source},
@@ -59,7 +55,11 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
         return Err(Error::new(2, "--json 需要配合子命令"));
     }
     if install::recover(&root, "MaaAshArms")? && !machine {
-        eprintln!("已处理上次中断的安装事务");
+        if args.command.is_none() {
+            menu::result_page("恢复完成", || eprintln!("已处理上次中断的安装事务。"));
+        } else {
+            eprintln!("已处理上次中断的安装事务");
+        }
     }
     let p = load_project(&root)?;
     match args.command {
@@ -183,7 +183,7 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
 
 /// 双击启动失败时等一次按键，脚本和重定向输入不等待。
 fn startup_error(error: &Error) {
-    eprintln!("\n  MaaAshArmsUpdater {VERSION}  ·  启动失败\n\n错误：{error}");
+    eprintln!("\n{}\n\n错误：{error}", menu::heading("启动失败"));
     if error.code == 3 {
         eprintln!(
             "\n解决方案：\n\
@@ -195,16 +195,7 @@ fn startup_error(error: &Error) {
              MaaAshArmsUpdater.exe"
         );
     }
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        println!("\n按任意键退出......");
-        #[cfg(windows)]
-        let pressed = startup_key::wait();
-        #[cfg(not(windows))]
-        let pressed = console::Term::stdout().read_key();
-        if pressed.is_err() {
-            let _ = menu::ask("无法读取按键，请按回车键退出");
-        }
-    }
+    menu::wait_for_key("退出");
 }
 
 /// 参数错误只输出本地提示，避免回显误传的密钥。

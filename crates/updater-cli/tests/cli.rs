@@ -202,6 +202,8 @@ fn menu_retries_failed_check_from_summary_or_update() {
     assert!(text.contains("[U] 执行更新"));
     assert!(!text.contains("[1] 下载并安装"), "{text}");
     assert_eq!(text.matches("正在检查更新").count(), 4);
+    assert_eq!(text.matches("·  检查更新失败").count(), 3);
+    assert!(!text.contains("按任意键"));
 }
 
 /// 退出子菜单后重绘主菜单，重定向输出保留记录且不插入清屏控制字符。
@@ -215,6 +217,19 @@ fn return_to_menu() {
     assert!(out.contains("项目 ID") && out.contains("输入无凭据的代理地址"));
     assert!(!out.contains('\x1b'));
     assert!(!dir.path().join(".maa-updater").exists());
+}
+
+/// 重定向菜单的失败信息保留原 stderr，下一条菜单输入照常处理。
+#[test]
+fn menu_failure_result_page_preserves_redirected_input() {
+    let dir = menu_fixture();
+    let (out, err) = run_menu(&dir, b"3\n8\n0\n0\n", "");
+    let title = format!("MaaAshArmsUpdater {}  ·  操作失败", env!("UPDATER_VERSION"));
+    assert!(out.contains(&title), "{out}");
+    assert!(!out.contains("按任意键"));
+    assert!(out.contains("项目 ID"), "下一条输入没有回到菜单：{out}");
+    assert!(err.contains("没有可用备份"), "{err}");
+    assert!(!out.contains('\x1b') && !err.contains('\x1b'));
 }
 
 /// 菜单设置跨进程生效，环境密钥不落盘，重置和无效配置都能回到默认值。

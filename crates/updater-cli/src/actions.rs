@@ -129,7 +129,9 @@ impl Session {
         {
             match install::credentials::save(project, &self.key) {
                 Ok(()) => self.storage = CdkStorage::Saved,
-                Err(e) => eprintln!("提示 · 本次 CDK 未保存，按 C 重新查询后可重试。{e}"),
+                Err(e) => menu::result_page("CDK 未保存", || {
+                    eprintln!("本次 CDK 未保存，按 C 重新查询后可重试。{e}")
+                }),
             }
         }
     }
@@ -244,11 +246,7 @@ impl Session {
         ))?;
         let progress = progress(chosen.size, mode.machine);
         let signed_mirror_link = r.source == Source::Mirrorchyan && !r.assets.is_empty();
-        let result = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress);
-        if !mode.command {
-            menu::clear_screen();
-        }
-        if let Err(e) = result {
+        if let Err(e) = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress) {
             if signed_mirror_link {
                 self.startup_link_failed = true;
             }
@@ -265,10 +263,15 @@ impl Session {
                 "expiry":r.expires.map(|t|cdk_expiry(Some(t)).1),"warnings":warnings,"error":null})
             );
         } else {
-            println!(
-                "✓ 更新完成\n  当前版本    {}\n  可回滚版本  {}",
+            let versions = format!(
+                "  当前版本    {}\n  可回滚版本  {}",
                 actual.current_version, p.current_version
-            )
+            );
+            if mode.command {
+                println!("✓ 更新完成\n{versions}");
+            } else {
+                menu::result_page("更新完成", || println!("{versions}"));
+            }
         }
         Ok(())
     }
@@ -298,8 +301,12 @@ pub fn restore(p: &Project, config: bool, mode: Mode) -> Result<()> {
             json!({"status":"rolled_back","project":p.project,"current_version":actual.current_version,
             "backup_version":p.current_version,"restored_config":config,"error":null})
         )
-    } else {
+    } else if mode.command {
         println!("✓ 已恢复 {}，{}", actual.current_version, action)
+    } else {
+        menu::result_page("回滚完成", || {
+            println!("已恢复 {}，{}。", actual.current_version, action)
+        });
     }
     Ok(())
 }
