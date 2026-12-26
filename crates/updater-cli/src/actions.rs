@@ -38,11 +38,30 @@ pub enum CdkStatus {
 
 #[derive(Default, Clone, Copy)]
 pub struct Mode {
-    pub machine: bool,
-    pub yes: bool,
+    machine: bool,
+    yes: bool,
+    command: bool,
 }
 
 impl Mode {
+    /// 一次性子命令保留调用终端的输出，只有菜单切换页面时清屏。
+    pub fn command(machine: bool, yes: bool) -> Self {
+        Self {
+            machine,
+            yes,
+            command: true,
+        }
+    }
+
+    /// 让选包和最终确认使用同一种交互方式。
+    fn prompt(self, question: &str) -> Result<String> {
+        if self.command {
+            menu::ask(question)
+        } else {
+            menu::submenu(question)
+        }
+    }
+
     /// 拒绝用重定向输入代替脚本的显式授权。
     pub fn authorize(self) -> Result<()> {
         if !self.yes && (self.machine || !io::stdin().is_terminal() || !io::stdout().is_terminal())
@@ -56,10 +75,17 @@ impl Mode {
     /// 未传 --yes 时，只有真实终端才能确认。
     pub fn confirm(self, question: &str) -> Result<()> {
         self.authorize()?;
-        if self.yes {
+        if self.yes
+            || matches!(
+                self.prompt(&format!("{question}？[y/N]"))?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "y" | "yes"
+            )
+        {
             Ok(())
         } else {
-            menu::confirm(question)
+            Err(Error::new(130, "操作已取消"))
         }
     }
 }
@@ -122,7 +148,7 @@ impl Session {
         }
     }
 
-    /// 先确认是否申请付费链接，再确认实际来源和安装目录。
+    /// 解析发行包后确认实际更新，再校验并安装文件。
     pub fn install(
         &mut self,
         p: &Project,
@@ -140,12 +166,6 @@ impl Session {
         } else {
             self.key.as_str()
         };
-        if r.source == Source::Mirrorchyan && r.assets.is_empty() && !key.is_empty() {
-            mode.confirm(&format!(
-                "向 MirrorChyan 申请 {} 的下载链接，可能消耗一次额度，继续吗",
-                r.tag
-            ))?;
-        }
         let resolved = provider.resolve(p, r, s.source, s.channel, key, &mut warnings);
         if let Some(e) = warnings
             .iter()
@@ -177,7 +197,7 @@ impl Session {
                     }
                 )
             }
-            let n = menu::submenu("请选择发行包，0 返回")?;
+            let n = mode.prompt("请选择发行包，0 返回")?;
             if n == "0" {
                 return Err(Error::new(130, "操作已取消"));
             }
@@ -224,7 +244,11 @@ impl Session {
         ))?;
         let progress = progress(chosen.size, mode.machine);
         let signed_mirror_link = r.source == Source::Mirrorchyan && !r.assets.is_empty();
-        if let Err(e) = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress) {
+        let result = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress);
+        if !mode.command {
+            menu::clear_screen();
+        }
+        if let Err(e) = result {
             if signed_mirror_link {
                 self.startup_link_failed = true;
             }

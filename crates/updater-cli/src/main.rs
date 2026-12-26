@@ -91,7 +91,7 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
         Some(Command::Rollback {
             restore_config,
             yes,
-        }) => actions::restore(&p, restore_config, Mode { machine, yes })?,
+        }) => actions::restore(&p, restore_config, Mode::command(machine, yes))?,
         Some(Command::Update {
             query,
             tag,
@@ -99,7 +99,7 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
             threads,
             yes,
         }) => {
-            let mode = Mode { machine, yes };
+            let mode = Mode::command(machine, yes);
             let mut s = query.settings()?;
             if tag.is_some() || asset.is_some() {
                 if s.source == Source::Mirrorchyan {
@@ -159,7 +159,7 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
         }
         Some(Command::Cdk(Cdk::Check { yes })) => {
             let provider = Provider::new(&Default::default())?;
-            Mode { machine, yes }.confirm("按 MirrorChyan 最新版本查询 CDK 状态，继续吗")?;
+            Mode::command(machine, yes).confirm("按 MirrorChyan 最新版本查询 CDK 状态，继续吗")?;
             if key.is_empty() && !machine && !yes {
                 key = menu::read_key()?
             }

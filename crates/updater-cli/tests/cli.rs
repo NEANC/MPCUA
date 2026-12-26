@@ -126,7 +126,7 @@ fn bundled_menu() {
         "[3] 回滚版本",
         "常用设置（自动保存）",
         "[4] GitHub 代理",
-        "[5] MirrorChyan CDK 管理",
+        "[5] 配置 CDK",
         "[6] 更新频道      正式版",
         "[7] 下载线程      4",
         "[8] 项目信息",
@@ -191,6 +191,17 @@ fn menu_startup_check() {
     assert_eq!(text.matches("正在检查更新").count(), 3, "{text}");
     assert!(!text.contains("正在查询 CDK") && !text.contains("下载并安装"));
     assert!(error.is_empty(), "{error}");
+}
+
+/// 启动检查失败后，摘要能重新查询，大小写更新快捷键都可直接重试。
+#[test]
+fn menu_retries_failed_check_from_summary_or_update() {
+    let dir = menu_fixture();
+    let (text, error) = run_menu(&dir, b"1\nu\nU\n0\n", "");
+    assert!(error.is_empty(), "{error}");
+    assert!(text.contains("[U] 执行更新"));
+    assert!(!text.contains("[1] 下载并安装"), "{text}");
+    assert_eq!(text.matches("正在检查更新").count(), 4);
 }
 
 /// 退出子菜单后重绘主菜单，重定向输出保留记录且不插入清屏控制字符。
@@ -334,6 +345,9 @@ fn cdk_menu() {
     assert!(!dir.path().join(".maa-updater").exists());
     assert!(text.contains("CDK 状态    已设置（未验证）"));
     assert!(text.contains("CDK 状态    未设置"));
+    let (before, after) = text.split_once("已清除 CDK").unwrap();
+    assert!(before.contains("[5] 更换 CDK") && !before.contains("[5] 配置 CDK"));
+    assert!(after.contains("[5] 配置 CDK") && !after.contains("[5] 更换 CDK"));
     assert!(text.contains("请先提供本次使用的 CDK"));
     assert!(!text.contains("正在查询") && !text.contains("private"));
 }
@@ -371,6 +385,7 @@ fn remembered_cdk() {
     let (text, error) = run_menu(&dir, b"R\n0\n", "");
     assert!(error.is_empty() && !text.contains("正在查询"));
     assert!(text.contains("CDK 状态    已从本机加载") && text.contains("CDK 有效期  按 C 查询"));
+    assert!(text.contains("[5] 更换 CDK"));
     assert_eq!(text.matches("已加密保存（当前用户）").count(), 2);
     let (text, error) = run_menu(&dir, b"0\n", "private-environment");
     assert!(error.is_empty() && text.contains("仅本次使用"));

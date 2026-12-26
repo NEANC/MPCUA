@@ -14,20 +14,6 @@ use updater_core::{
 };
 use zeroize::Zeroizing;
 
-/// 只有明确同意才继续。
-pub fn confirm(question: &str) -> Result<()> {
-    if matches!(
-        ask(&format!("{question}？[y/N]"))?
-            .to_ascii_lowercase()
-            .as_str(),
-        "y" | "yes"
-    ) {
-        Ok(())
-    } else {
-        Err(Error::new(130, "操作已取消"))
-    }
-}
-
 /// 用星号反馈输入进度，确认时只显示去除首尾空白后的字符数。
 pub fn read_key() -> Result<Zeroizing<String>> {
     Mode::default()
@@ -67,14 +53,20 @@ pub fn ask(prompt: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-/// 只在用户明确返回时清理交互窗口，保留脚本输出和主菜单退出前的记录。
+/// 仅在真实交互终端清理当前页面，重定向输出保留完整记录。
+pub fn clear_screen() {
+    if io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && let Err(e) = console::Term::stdout().clear_screen()
+    {
+        eprintln!("提示 · 无法清理终端窗口。{e}");
+    }
+}
+
+/// 清理交互页面后返回用户输入，重定向输出不包含控制字符。
 pub fn submenu(prompt: &str) -> Result<String> {
     let choice = ask(prompt)?;
-    if choice == "0" && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        console::Term::stdout()
-            .clear_screen()
-            .map_err(|_| Error::new(1, "无法清理终端窗口"))?;
-    }
+    clear_screen();
     Ok(choice)
 }
 
@@ -167,6 +159,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
                 session.storage = CdkStorage::Entered;
             }
             Err(e) => {
+                clear_screen();
                 eprintln!("提示 · {e}，CDK 保持不变");
                 return Ok(());
             }
@@ -180,7 +173,10 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<()> {
     }
     println!("正在查询 CDK 状态...");
     let settings = &session.settings;
-    match Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &session.key)) {
+    let result =
+        Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &session.key));
+    clear_screen();
+    match result {
         Ok(until) => {
             session.authorization_failed =
                 until.is_some_and(|time| time > 0 && time <= chrono::Utc::now().timestamp());
@@ -493,42 +489,53 @@ fn late_startup_cdk_status_preserves_manual_result() {
     assert!(!session.authorization_failed);
 }
 
-/// 复用启动时的发布记录，只有用户指定版本时才允许降级。
+/// 显示所选发布的完整日志，保留版本号以便清屏后识别。
+fn full_notes(r: &Release) {
+    println!("\n  完整更新日志    {}\n", r.tag);
+    if r.notes.is_empty() {
+        println!("此版本没有更新日志");
+    } else {
+        println!("{}", r.notes);
+    }
+}
+
+/// 摘要只提供日志和返回，不触发选包或安装。
+fn update_summary(p: &Project, settings: &Settings, r: &Release) -> Result<()> {
+    println!("\n  更新摘要");
+    actions::checked(p, settings, r, &[], false)?;
+    if submenu("[2] 查看完整更新日志  [0] 返回")? == "2" {
+        full_notes(r);
+        submenu("[0] 返回")?;
+    }
+    Ok(())
+}
+
+/// 执行更新复用启动检查结果，只有指定版本允许降级。
 fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Result<()> {
     let provider = Provider::new(&session.settings)?;
-    let (r, available) = if let Some(r) = latest {
-        println!("\n  更新摘要");
-        let available = actions::checked(p, &session.settings, r, &[], false)?;
-        (r.clone(), available)
+    let r = if let Some(r) = latest {
+        if !version::newer(&r.tag, &p.current_version)? {
+            println!("无需更新");
+            return Ok(());
+        }
+        r.clone()
     } else {
         let Some(r) = choose_version(&provider, p)? else {
             return Ok(());
         };
         preview(p, &r);
-        (r, true)
-    };
-    let prompt = if available {
-        "[1] 下载并安装  [2] 查看完整更新日志  [0] 返回"
-    } else {
-        "[2] 查看完整更新日志  [0] 返回"
-    };
-    loop {
-        match submenu(prompt)?.as_str() {
-            "1" if available => {
-                return session.install(p, &provider, r, Mode::default(), None, vec![]);
+        loop {
+            match submenu("[1] 下载并安装  [2] 查看完整更新日志  [0] 返回")?.as_str()
+            {
+                "1" => break,
+                "2" => full_notes(&r),
+                "0" => return Ok(()),
+                _ => println!("请输入菜单编号"),
             }
-            "2" => println!(
-                "{}",
-                if r.notes.is_empty() {
-                    "此版本没有更新日志"
-                } else {
-                    &r.notes
-                }
-            ),
-            "0" => return Ok(()),
-            _ => println!("请输入菜单编号"),
         }
-    }
+        r
+    };
+    session.install(p, &provider, r, Mode::default(), None, vec![])
 }
 
 /// 菜单启动时检查一次，项目或查询条件改变后重新检查。
@@ -577,6 +584,11 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             Some(_) => "手动指定",
         };
         let (status, until) = session.cdk_info();
+        let cdk_action = if session.key.is_empty() {
+            "配置 CDK"
+        } else {
+            "更换 CDK"
+        };
         let storage = match session.storage {
             _ if session.key.is_empty() => "—",
             CdkStorage::Temporary => "仅本次使用（环境变量）",
@@ -588,8 +600,8 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             "\n  MaaAshArmsUpdater {}  ·  灰烬战线小助手更新器\n\
              \n  项目名称    {}\n  当前版本    {}\n  最新版本    {}\n  客户端      {} · Windows x64\n  项目目录    {}\n  本地备份    {backup}\n\
              \n  MirrorChyan 状态    {}\n  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}\n\
-             \n  [1] 更新摘要    [2] 指定版本    [3] 回滚版本\n\
-             \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] MirrorChyan CDK 管理\n  [6] 更新频道      {}\n  [7] 下载线程      {}（仅 GitHub）\n\
+             \n  [U] 执行更新    [1] 更新摘要    [2] 指定版本    [3] 回滚版本\n\
+             \n  常用设置（自动保存）\n  [4] GitHub 代理   {proxy}\n  [5] {cdk_action}\n  [6] 更新频道      {}\n  [7] 下载线程      {}（仅 GitHub）\n\
              \n  [8] 项目信息    [C] 查询 CDK    [X] 清除 CDK\n  [R] 重置设置    [0] 退出\n\
              \n  更新前请退出 MaaAshArms。\n",
             crate::VERSION,
@@ -603,20 +615,23 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             s.threads,
         );
         let choice = ask("请选择操作")?.to_ascii_lowercase();
+        if choice == "0" {
+            return Ok(());
+        }
+        clear_screen();
         let result = match choice.as_str() {
-            "1" => {
+            "1" | "u" => {
                 if latest.failed() {
-                    let key = if session.authorization_failed {
-                        ""
-                    } else {
-                        session.key.as_str()
-                    };
-                    latest = Latest::check(&p, &session.settings, key);
+                    // 重试只取版本信息，待执行更新时再申请缺失的链接。
+                    latest = Latest::check(&p, &session.settings, "");
                 } else {
                     latest.poll(Duration::from_secs(3));
                 }
                 apply_startup_cdk_status(&mut latest, &mut session);
                 match &latest {
+                    Latest::Ready { release, .. } if choice == "1" => {
+                        update_summary(&p, &session.settings, release)
+                    }
                     Latest::Ready { release, .. } => update(&p, &mut session, Some(release)),
                     _ => Ok(()),
                 }
@@ -631,7 +646,6 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
                 submenu("[0] 返回")?;
                 Ok(())
             }
-            "0" => return Ok(()),
             choice => setting(&p, choice, &mut session.settings),
         };
         if let Err(e) = result {
