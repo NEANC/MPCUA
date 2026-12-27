@@ -143,6 +143,31 @@ fn demo() -> Project {
     }
 }
 
+/// 已识别 MWU 的项目可以看到 7z 包及原因，但自动和手动选包都不能安装它。
+#[test]
+fn mwu_7z_is_visible_but_not_installable() {
+    let tag = "v0.23.0";
+    let name = "MWU-win-x86_64-v0.23.0.7z";
+    let release = json!({"tag_name":tag, "assets":[{
+        "name": name,
+        "browser_download_url": format!("https://github.com/ravizhan/MWU/releases/download/{tag}/{name}"),
+        "digest": format!("sha256:{}", "a".repeat(64))
+    }]});
+    let (api, _) = server(vec![(200, "", release.clone()), (200, "", release)]);
+    let mut p = demo();
+    p.client = Some("MWU".into());
+    p.entry = Some("MWU.exe".into());
+
+    let items = api.manual_assets(&p, tag).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].client.as_deref(), Some("MWU"));
+    assert_eq!(items[0].reason.as_deref(), Some("当前仅支持 ZIP 完整包"));
+    assert!(items[0].checked_hash().is_err());
+    let auto = api.by_tag(&p, tag).unwrap();
+    assert_eq!(auto.select(None).unwrap_err().code, 5);
+    assert_eq!(auto.select(Some(name)).unwrap_err().code, 5);
+}
+
 /// M9A 手动列表合并两个官方仓库，保留客户端和不可安装原因。
 #[test]
 fn manual_assets_lists_both_m9a_repositories() {
