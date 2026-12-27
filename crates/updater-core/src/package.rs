@@ -36,6 +36,7 @@ pub(crate) fn safe_path(name: &str) -> Result<()> {
             || (base.chars().count() <= 8 && base.as_bytes().windows(2)
                 .any(|w| w[0] == b'~' && w[1].is_ascii_digit()))
             || part.eq_ignore_ascii_case(".maa-updater")
+            || part.eq_ignore_ascii_case(".mpcua")
         {
             return Err(Error::new(7, "路径包含越界、系统保留名或无效字符"));
         }

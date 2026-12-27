@@ -76,7 +76,7 @@ fn cdk_requires_both_parts() {
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));
     save(&p, "private-demo").unwrap();
-    let file = p.root.join(".maa-updater/cdk.dat");
+    let file = p.root.join(".mpcua/cdk.dat");
     let original = fs::read(&file).unwrap();
     let mut records: BTreeMap<String, Vec<u8>> = install::read(&file).unwrap();
     *records.values_mut().next().unwrap().last_mut().unwrap() ^= 1;
@@ -104,7 +104,7 @@ fn cdk_interrupted_switch() {
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));
-    let file = p.root.join(".maa-updater/cdk.dat");
+    let file = p.root.join(".mpcua/cdk.dat");
     save(&p, "private-old").unwrap();
     let previous = read_record(&name.0).unwrap().unwrap();
     let mut both = read_local(&file).unwrap();
@@ -158,7 +158,7 @@ fn cdk_damaged_file() {
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));
     save(&p, "private-demo").unwrap();
-    let file = p.root.join(".maa-updater/cdk.dat");
+    let file = p.root.join(".mpcua/cdk.dat");
     let key = read_record(&name.0).unwrap().unwrap();
     for bad in [b"{".to_vec(), vec![b' '; MAX_FILE as usize + 1]] {
         fs::write(&file, &bad).unwrap();

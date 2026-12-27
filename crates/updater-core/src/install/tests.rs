@@ -121,11 +121,7 @@ fn lock_and_tamper() {
     assert!(Store::open(root).is_err());
     drop(store);
     upgrade(root, 2, &|_| {}).unwrap();
-    fs::write(
-        root.join(".maa-updater/backup/files/interface.json"),
-        b"wrong",
-    )
-    .unwrap();
+    fs::write(root.join(".mpcua/backup/files/interface.json"), b"wrong").unwrap();
     assert_eq!(
         rollback::restore(&Project::load(root).unwrap(), false)
             .unwrap_err()
@@ -168,7 +164,7 @@ fn failed_validation() {
     assert!(r.is_err());
     assert_eq!(Project::load(root).unwrap().current_version, "v1");
     assert!(!root.join("special.bin").exists());
-    assert!(!root.join(".maa-updater/transaction.json").exists());
+    assert!(!root.join(".mpcua/transaction.json").exists());
 }
 
 /// Windows 打开文件禁止写共享时，项目保持原状。
@@ -306,4 +302,46 @@ fn settings_survive_rollback() {
         fs::write(p.root.join(STATE).join("settings.json"), invalid).unwrap();
         assert!(load_settings(&p.root).is_err());
     }
+}
+
+/// 只读加载不改目录，首次写操作保留旧设置、备份及凭据密文。
+#[test]
+fn migrate_legacy() {
+    let d = fixture();
+    let p = Project::load(d.path()).unwrap();
+    let old = p.root.join(".maa-updater");
+    fs::create_dir_all(old.join("backup")).unwrap();
+    fs::write(old.join("v3.lock"), b"").unwrap();
+    fs::write(old.join("settings.json"), br#"{"threads":7}"#).unwrap();
+    fs::write(old.join("cdk.dat"), b"opaque").unwrap();
+    fs::write(old.join("backup/test"), b"backup").unwrap();
+    assert_eq!(load_settings(&p.root).unwrap().threads, 7);
+    assert!(!p.root.join(".mpcua").exists());
+    save_settings(&p, &Settings::default()).unwrap();
+    assert!(!old.exists());
+    assert_eq!(fs::read(p.root.join(".mpcua/cdk.dat")).unwrap(), b"opaque");
+    assert_eq!(
+        fs::read(p.root.join(".mpcua/backup/test")).unwrap(),
+        b"backup"
+    );
+    fs::create_dir(&old).unwrap();
+    assert!(save_settings(&p, &Settings::default()).is_err());
+    assert!(old.is_dir());
+}
+
+/// 既有凭据仅随目录迁移，不重新封装密钥或改写密文。
+#[cfg(windows)]
+#[test]
+fn preserves_credentials_after_rename() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    credentials::save(&p, "dummy-test-only").unwrap();
+    let state = p.root.join(STATE);
+    let bytes = fs::read(state.join("cdk.dat")).unwrap();
+    fs::rename(&state, p.root.join(LEGACY)).unwrap();
+    let loaded = credentials::load(&p);
+    let migrated = fs::read(state.join("cdk.dat"));
+    credentials::clear(&p).unwrap();
+    assert_eq!(loaded.unwrap().unwrap().as_str(), "dummy-test-only");
+    assert_eq!(migrated.unwrap(), bytes);
 }

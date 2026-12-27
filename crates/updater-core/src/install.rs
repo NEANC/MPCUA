@@ -18,7 +18,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const STATE: &str = ".maa-updater";
+const STATE: &str = ".mpcua";
+const LEGACY: &str = ".maa-updater";
 type Manifest = BTreeMap<String, String>;
 
 #[derive(Clone, Copy)]
@@ -77,11 +78,21 @@ fn guarded(root: &Path, name: &str) -> Result<PathBuf> {
 
 /// 只访问本更新器创建的状态目录。
 pub(crate) fn state_dir(root: &Path) -> Result<Option<PathBuf>> {
-    let state = root.join(STATE);
-    if !regular(&state)? {
-        return Ok(None);
-    }
-    if !regular(&state.join("v3.lock"))? {
+    let current = root.join(STATE);
+    let old = root.join(LEGACY);
+    let state = match (regular(&current)?, regular(&old)?) {
+        (true, true) => {
+            return Err(Error::new(
+                8,
+                ".mpcua 和 .maa-updater 同时存在，请核对后只保留一套更新记录",
+            ));
+        }
+        (true, false) => current,
+        (false, true) => old,
+        _ => return Ok(None),
+    };
+    let marker = state.join("v3.lock");
+    if !regular(&marker)? || !marker.is_file() {
         return Err(Error::new(8, "已有同名运行目录，无法确认归属"));
     }
     Ok(Some(state))
@@ -123,13 +134,24 @@ pub fn load_settings(root: &Path) -> Result<Settings> {
     Ok(settings)
 }
 
-/// 只获取项目锁，保存设置时不初始化安装事务或清理暂存目录。
-fn lock_state(root: &Path) -> Result<(PathBuf, File)> {
-    let state = root.join(STATE);
-    if state_dir(root)?.is_none() {
-        fs::create_dir(&state).map_err(disk)?;
-        File::create_new(state.join("v3.lock")).map_err(disk)?;
+/// 只读提示中断状态，查看信息和查版不会回放事务。
+pub fn pending(root: &Path) -> Result<bool> {
+    match state_dir(root)? {
+        Some(state) => regular(&state.join("transaction.json")),
+        None => Ok(false),
     }
+}
+
+/// 先锁住实际使用的目录，旧目录未处理完的事务必须留在原处恢复。
+fn acquire(root: &Path) -> Result<(PathBuf, File)> {
+    let state = if let Some(existing) = state_dir(root)? {
+        existing
+    } else {
+        let new = root.join(STATE);
+        fs::create_dir(&new).map_err(disk)?;
+        File::create_new(new.join("v3.lock")).map_err(disk)?;
+        new
+    };
     let lock = File::options()
         .read(true)
         .write(true)
@@ -138,6 +160,21 @@ fn lock_state(root: &Path) -> Result<(PathBuf, File)> {
     lock.try_lock()
         .map_err(|_| Error::new(8, "另一个更新器正在操作此项目"))?;
     Ok((state, lock))
+}
+
+/// 只获取项目锁，保存设置时不初始化安装事务或清理暂存目录。
+fn lock_state(root: &Path) -> Result<(PathBuf, File)> {
+    let (state, lock) = acquire(root)?;
+    if !state.ends_with(LEGACY) {
+        return Ok((state, lock));
+    }
+    if regular(&state.join("transaction.json"))? {
+        return Err(Error::new(8, "旧目录有未完成的事务，请先恢复"));
+    }
+    // Windows 不允许重命名含打开句柄的目录。并发占用时重命名失败，重新加锁前不写数据。
+    drop(lock);
+    fs::rename(&state, root.join(STATE)).map_err(disk)?;
+    acquire(root)
 }
 
 /// 设置与轮换备份并排存放，CDK 不属于 Settings。
@@ -209,11 +246,23 @@ fn current(path: &Path) -> bool {
 }
 
 impl Store {
-    /// 不等锁，批处理和交互入口共享同一把目录锁。
+    /// 更新和回滚先恢复旧事务，再准备全新的同卷暂存区。
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize().map_err(disk)?;
+        if let Some(legacy) = state_dir(&root)?
+            && legacy.ends_with(LEGACY)
+            && pending(&root)?
+        {
+            let (state, lock) = acquire(&root)?;
+            let previous = Store {
+                root: root.clone(),
+                state,
+                _lock: lock,
+            };
+            previous.resume()?;
+        }
         let (state, lock) = lock_state(&root)?;
-        let store = Self {
+        let store = Store {
             root,
             state,
             _lock: lock,

@@ -1,6 +1,7 @@
 /target/
 /dist/
 /.maa-updater/
+/.mpcua/
 .env
 /docs/superpowers/
 /.superpowers/

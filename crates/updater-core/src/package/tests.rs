@@ -27,6 +27,7 @@ fn windows_paths() {
         "a. /b",
         "x//b",
         ".maa-updater/backup/a",
+        ".MPcUa/settings.json",
         "./f",
         "PROGRA~1/b",
         "data/CONFIG~1.JSO",
