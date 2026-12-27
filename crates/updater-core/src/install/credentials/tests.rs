@@ -122,6 +122,35 @@ fn cdk_interrupted_switch() {
     assert!(read_record(&name.0).unwrap().is_none());
 }
 
+/// 模拟系统返回写入成功却仍读到旧值，只有真正切换密钥才可删除上一版密文。
+#[test]
+fn cdk_stale_write() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let name = TestRecord(target(&p));
+    save(&p, "private-first").unwrap();
+    let (state, lock) = install::lock_state(&p.root).unwrap();
+    let file = state.join("cdk.dat");
+    let missed = replace(&file, &name.0, "private-lost", |_, _| Ok(()));
+    drop(lock);
+    assert!(missed.is_err());
+    assert_eq!(load(&p).unwrap().unwrap().as_str(), "private-first");
+    let (_, lock) = install::lock_state(&p.root).unwrap();
+    let mut first = true;
+    replace(&file, &name.0, "private-retried", |name, data| {
+        if first {
+            first = false;
+            Ok(())
+        } else {
+            write_record(name, data)
+        }
+    })
+    .unwrap();
+    drop(lock);
+    assert_eq!(load(&p).unwrap().unwrap().as_str(), "private-retried");
+    assert_eq!(read_local(&file).unwrap().len(), 1);
+}
+
 /// 本地文件不可信，损坏时仍可撤销密钥，不能误删其他用户的内容。
 #[test]
 fn cdk_damaged_file() {

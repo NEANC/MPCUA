@@ -207,18 +207,41 @@ fn read_record(name: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// WinCred 返回成功后仍可能读到旧值。仅在不一致时重试，不能确认时不清理密文。
+fn confirm_record(
+    name: &str,
+    expected: Option<&[u8]>,
+    mut retry: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    for delay in [0, 10, 40] {
+        if delay != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            retry()?;
+        }
+        if read_record(name)?.as_deref() == expected {
+            return Ok(());
+        }
+    }
+    Err(Error::new(
+        11,
+        "Windows 凭据管理器回读不一致，已保留本地密文，请重试",
+    ))
+}
+
 /// 已删除的目标可再次清除，不触及其他项目。
 fn delete_record(name: &str) -> Result<()> {
-    let name = wide(name);
-    // SAFETY: 目标名称以 NUL 结尾且在调用期间有效。
-    unsafe {
-        if CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) == 0
-            && GetLastError() != ERROR_NOT_FOUND
+    let target = wide(name);
+    let delete = || {
+        // SAFETY: 目标名称以 NUL 结尾且在调用期间有效。
+        if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0
+            && unsafe { GetLastError() } != ERROR_NOT_FOUND
         {
             return Err(Error::new(11, "无法从 Windows 凭据管理器删除 CDK"));
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    delete()?;
+    confirm_record(name, None, delete)
 }
 
 /// 共享安装目录内按用户和项目隔离，文件中不保存明文 SID 或安装路径。
@@ -306,22 +329,29 @@ fn decrypt_local(
     unseal(name, wrapped, data)
 }
 
-/// 项目锁内先保留旧密文并写入新密文，回读通过后以 WinCred 的单次替换为提交点。
-fn replace(path: &Path, name: &str, cdk: &str) -> Result<()> {
+/// 项目锁内先保留旧密文并写入新密文，回读通过后切换系统密钥。
+fn replace(
+    path: &Path,
+    name: &str,
+    cdk: &str,
+    mut write: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
     let (wrapped, data) = seal(name, cdk)?;
     let prefix = scope(name)?;
     let id = record_id(&prefix, &wrapped);
     let mut records = read_local(path)?;
     records.insert(id.clone(), data);
     write_local(path, &records)?;
+    let key = [MAGIC, &wrapped].concat();
     let committed = decrypt_local(path, name, &prefix, &wrapped).and_then(|actual| {
         if actual.as_str() != cdk {
             return Err(Error::new(11, "本地 CDK 回读校验失败"));
         }
-        write_record(name, &[MAGIC, &wrapped].concat())
+        write(name, &key)
     });
     let count = records.len();
     if committed.is_ok() {
+        confirm_record(name, Some(&key), || write(name, &key))?;
         records.retain(|key, _| !key.starts_with(&prefix) || key == &id);
     } else {
         records.remove(&id);
@@ -336,7 +366,7 @@ fn replace(path: &Path, name: &str, cdk: &str) -> Result<()> {
 /// 只保存已经验证的菜单输入，和更新、回滚共用项目锁。
 pub fn save(p: &Project, cdk: &str) -> Result<()> {
     let (state, _lock) = super::lock_state(&p.root)?;
-    replace(&state.join(FILE), &target(p), cdk)
+    replace(&state.join(FILE), &target(p), cdk, write_record)
 }
 
 /// 首次读取旧记录时自动迁移。没有凭据的首次启动不创建目录。
@@ -364,7 +394,7 @@ pub fn load(p: &Project) -> Result<Option<Zeroizing<String>>> {
         return decrypt_local(&path, &name, &scope(&name)?, wrapped).map(Some);
     }
     let cdk = legacy_cdk(&name, &record)?;
-    replace(&path, &name, &cdk)
+    replace(&path, &name, &cdk, write_record)
         .map_err(|e| Error::new(11, format!("旧版凭据迁移未完成，下次启动将重试。{e}")))?;
     Ok(Some(cdk))
 }
