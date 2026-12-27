@@ -18,6 +18,7 @@ pub struct Session {
     pub authorization_failed: bool,
     pub startup_link_failed: bool,
     pub selection: Option<ManualSelection>,
+    pub selection_stale: bool,
 }
 
 #[derive(Clone)]
@@ -107,6 +108,11 @@ pub fn checked(
 ) -> Result<bool> {
     let available = version::newer(&r.tag, &p.current_version)?;
     if machine {
+        let selected = r.select(None).ok();
+        let reason = p.reason.clone().or_else(|| {
+            (r.source == Source::Github && selected.is_none())
+                .then(|| r.select(None).unwrap_err().message)
+        });
         println!(
             "{}",
             json!({
@@ -114,7 +120,7 @@ pub fn checked(
                 "project":p.project,"current_version":p.current_version,"target_version":r.tag,
                 "channel":s.channel,"source":r.source,"asset":r.select(None).ok().map(|a|&a.name),
                 "candidates":r.assets,"client":p.client,"architecture":p.architecture,
-                "selection":null,"reason":p.reason,"protected_paths":install::protected_paths(p)?,
+                "selection":selected.map(|a|json!({"name":a.name,"repo":a.repo,"client":a.client})),"reason":reason,"protected_paths":install::protected_paths(p)?,
                 "pending":install::pending(&p.root)?,"warnings":warnings,"error":null
             })
         );
@@ -180,7 +186,16 @@ impl Session {
                 r.tag
             ))?;
         }
-        let resolved = provider.resolve(p, r, s.source, s.channel, key, &mut warnings);
+        let explicit_mirror = self
+            .selection
+            .as_ref()
+            .is_some_and(|choice| choice.asset.repo == "MirrorChyan" && choice.tag == r.tag);
+        let requested = if explicit_mirror {
+            Source::Mirrorchyan
+        } else {
+            s.source
+        };
+        let resolved = provider.resolve(p, r, requested, s.channel, key, &mut warnings);
         if let Some(e) = warnings
             .iter()
             .chain(resolved.as_ref().err())
@@ -189,6 +204,14 @@ impl Session {
             self.cdk = CdkStatus::Failed(e.message.clone());
         }
         let r = resolved?;
+        if explicit_mirror
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| r.select(None).ok() != Some(&selection.asset))
+        {
+            return Err(Error::new(5, "所选镜像包已变化，请重新选择"));
+        }
         let select_package = !mode.yes && name.is_none() && r.assets.len() > 1;
         if !mode.command {
             if select_package {
@@ -258,10 +281,15 @@ impl Session {
                 eprintln!("警告 · 正在降级，当前配置可能不兼容旧版本。")
             }
             println!(
-                "  安装目录    {}\n  更新来源    {}\n  发行包      {}\n  更新方式    全量更新 · {}\n  保留本地配置。请先退出项目客户端。",
+                "  安装目录    {}\n  更新来源    {}\n  发行包      {}\n  更新方式    {} · {}\n  保留本地配置。请先退出项目客户端。",
                 directory(p),
                 source(r.source),
                 chosen.name,
+                if chosen.incremental_from.is_some() {
+                    "增量更新"
+                } else {
+                    "全量更新"
+                },
                 download_size(chosen.size)
             );
         }
@@ -286,6 +314,8 @@ impl Session {
             }
             return Err(e);
         }
+        self.selection = None;
+        self.selection_stale = false;
         let actual = Project::load(&p.root)?;
         if mode.machine {
             let selection = name.map(|_| json!({"repo":chosen.repo,"name":chosen.name}));
@@ -294,6 +324,7 @@ impl Session {
                 json!({"status":"updated","project":p.project,"current_version":actual.current_version,
                 "target_version":r.tag,"backup_version":p.current_version,"downgrade":downgrade,
                 "channel":self.settings.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
+                "update_type":if chosen.incremental_from.is_some(){"incremental"}else{"full"},"incremental_from":chosen.incremental_from,
                 "client":actual.client,"architecture":actual.architecture,"selection":selection,
                 "reason":actual.reason,"protected_paths":install::protected_paths(&actual)?,
                 "expiry":r.expires.map(|t|cdk_expiry(Some(t)).1),"warnings":warnings,"error":null})
@@ -312,7 +343,7 @@ impl Session {
         Ok(())
     }
 
-    /// 安装本次运行明确选中的 GitHub 包，并在包内身份核验后确认。
+    /// 手选镜像只复用本次授权，GitHub 附件则在执行前按仓库、文件和摘要复查。
     pub fn install_manual(
         &mut self,
         p: &Project,
@@ -321,7 +352,35 @@ impl Session {
     ) -> Result<()> {
         mode.authorize()?;
         p.require_entry()?;
-        let refreshed = Provider::new(&self.settings)?
+        if self.selection_stale {
+            return Err(Error::new(5, "所选包体已失效，请重新选择"));
+        }
+        let provider = Provider::new(&self.settings)?;
+        if selection.asset.repo == "MirrorChyan" {
+            if self.authorization_failed
+                || self.key.is_empty()
+                || self
+                    .selection
+                    .as_ref()
+                    .is_none_or(|s| s.asset != selection.asset || s.tag != selection.tag)
+            {
+                return Err(Error::new(5, "镜像授权已失效，请重新选择包体"));
+            }
+            let expires = match self.cdk {
+                CdkStatus::Checked(value) => value,
+                _ => None,
+            };
+            let r = Release {
+                tag: selection.tag,
+                source: Source::Mirrorchyan,
+                prerelease: false,
+                notes: String::new(),
+                assets: vec![selection.asset],
+                expires,
+            };
+            return self.install(p, &provider, r, mode, None, vec![]);
+        }
+        let refreshed = provider
             .manual_assets(p, &selection.tag)?
             .into_iter()
             .filter(|asset| {
@@ -335,9 +394,6 @@ impl Session {
             return Err(Error::new(5, "所选包体信息已变化，请重新选择"));
         }
         asset.checked_hash()?;
-        if asset.incremental_from.is_some() {
-            return Err(Error::new(7, "目前只支持手动选择全量发行包"));
-        }
         if !mode.machine {
             println!(
                 "  安装目录    {}\n  更新来源    GitHub\n  发行仓库    {}\n  发行包      {}\n  更新方式    全量更新 · {}\n  包内身份待核验，下载完成后确认实际客户端。",

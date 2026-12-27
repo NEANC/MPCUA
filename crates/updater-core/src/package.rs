@@ -124,9 +124,112 @@ pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<St
     Ok(files)
 }
 
-/// 检查 ZIP，再在全新目录中逐项解压及校验 CRC，返回发行文件清单。
+/// 增量包变更清单；省略字段表示没有该类变更。
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Changes {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+    pub added_dir: Vec<String>,
+    pub deleted_dir: Vec<String>,
+}
+
+/// 只接受根目录的清单，核对所有增改内容及目录关系，解压始终在全新的暂存区内。
+pub(crate) fn unpack_incremental(path: &Path, dest: &Path) -> Result<Changes> {
+    let invalid = || Error::new(7, "增量包无效、含受保护路径或与 changes.json 不符");
+    let mut dirs = HashSet::new();
+    let mut files = extract_archive(path, dest, Some(&mut dirs))?;
+    if !files.iter().any(|name| name == "changes.json") {
+        return Err(invalid());
+    }
+    let manifest = dest.join("changes.json");
+    let changes: Changes = serde_json::from_reader(io::BufReader::new(
+        File::open(&manifest).map_err(|_| invalid())?,
+    ))
+    .map_err(|_| invalid())?;
+    files.retain(|n| n != "changes.json");
+    files.sort_unstable();
+    let mut expected: Vec<_> = changes
+        .added
+        .iter()
+        .chain(&changes.modified)
+        .cloned()
+        .collect();
+    expected.sort_unstable();
+    if files != expected {
+        return Err(invalid());
+    }
+
+    let mut operations = std::collections::HashMap::new();
+    for (list, directory, deleting) in [
+        (&changes.added, false, false),
+        (&changes.modified, false, false),
+        (&changes.deleted, false, true),
+        (&changes.added_dir, true, false),
+        (&changes.deleted_dir, true, true),
+    ] {
+        for name in list {
+            safe_path(name)?;
+            if protected(name)
+                || name
+                    .split('/')
+                    .next()
+                    .unwrap()
+                    .eq_ignore_ascii_case("changes.json")
+                || operations
+                    .insert(name.to_lowercase(), (directory, deleting))
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    if operations.is_empty() {
+        return Err(invalid());
+    }
+    for (path, (_, deleting)) in &operations {
+        let mut child = path.as_str();
+        while let Some((parent, _)) = child.rsplit_once('/') {
+            if let Some((directory, remove)) = operations.get(parent)
+                && (!directory || remove != deleting)
+            {
+                return Err(invalid());
+            }
+            child = parent;
+        }
+    }
+    // 显式 ZIP 目录也可能只是上级文件夹，新增空目录以清单为准。
+    for name in files.iter().chain(&changes.added_dir) {
+        let mut path = name.as_str();
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            dirs.remove(parent);
+            path = parent;
+        }
+    }
+    for name in &changes.added_dir {
+        dirs.remove(name);
+        fs::create_dir_all(dest.join(name)).map_err(|_| Error::new(8, "无法创建增量目录"))?;
+    }
+    if !dirs.is_empty() {
+        return Err(invalid());
+    }
+    fs::remove_file(manifest).map_err(|_| Error::new(8, "无法移除增量清单"))?;
+    Ok(changes)
+}
+
+/// 整包允许唯一外层目录，仍需在独立目录核对身份。
 pub(crate) fn extract(path: &Path, dest: &Path) -> Result<Vec<String>> {
-    let invalid = || Error::new(7, "整包 ZIP 损坏、条目重复或包含链接");
+    extract_archive(path, dest, None)
+}
+
+/// 统一检查 ZIP 路径、链接、条目数、解压大小及 CRC。
+fn extract_archive(
+    path: &Path,
+    dest: &Path,
+    mut patch_dirs: Option<&mut HashSet<String>>,
+) -> Result<Vec<String>> {
+    let invalid = || Error::new(7, "ZIP 损坏、条目重复或含不允许的路径");
     let disk = || Error::new(8, "无法写入暂存目录");
     let mut archive =
         ZipArchive::new(File::open(path).map_err(|_| invalid())?).map_err(|_| invalid())?;
@@ -139,13 +242,24 @@ pub(crate) fn extract(path: &Path, dest: &Path) -> Result<Vec<String>> {
         let f = archive.by_index_raw(i).map_err(|_| invalid())?;
         let name = f.name().strip_suffix('/').unwrap_or(f.name());
         safe_path(name)?;
+        if let Some(dirs) = patch_dirs.as_mut() {
+            if protected(name)
+                || (name.eq_ignore_ascii_case("changes.json") && f.size() > 8 * 1024 * 1024)
+            {
+                return Err(invalid());
+            }
+            if f.is_dir() {
+                dirs.insert(name.to_owned());
+            }
+        }
         if f.is_symlink() || f.encrypted() || !names.insert(name.to_lowercase()) {
             return Err(invalid());
         }
         total = total.checked_add(f.size()).ok_or_else(invalid)?;
     }
     // 只有整个发行包共享一层外壳且该层含 PI 时，才能安全去掉这层目录。
-    let wrapped = !names.contains("interface.json")
+    let wrapped = patch_dirs.is_none()
+        && !names.contains("interface.json")
         && !names.contains("changes.json")
         && names
             .iter()

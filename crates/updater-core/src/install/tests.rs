@@ -437,7 +437,14 @@ fn repair_retains_healthy_backup() {
         )
         .unwrap();
     store
-        .full(&broken, store.manifest().unwrap(), new, true, &|_| {})
+        .deploy(
+            &broken,
+            store.manifest().unwrap(),
+            new,
+            BTreeMap::new(),
+            true,
+            &|_| {},
+        )
         .unwrap();
     drop(store);
     assert_eq!(rollback::info(root).unwrap().unwrap().version, "v1");
@@ -484,7 +491,9 @@ fn snapshot_preserves_verified_baseline() {
         download::hash(&dest.join("interface.json")).unwrap(),
     );
     new.identity.as_mut().unwrap().version = "v2".into();
-    store.full(&p, old.clone(), new, false, &|_| {}).unwrap();
+    store
+        .deploy(&p, old.clone(), new, BTreeMap::new(), false, &|_| {})
+        .unwrap();
     let snapshot: Snapshot = read(&store.state.join("backup/record.json")).unwrap();
     assert_eq!(snapshot.manifest.files, old.files);
     drop(store);
@@ -565,7 +574,14 @@ fn restrict_repair_to_verified_content() {
         .unwrap();
     assert!(
         store
-            .full(&p, store.manifest().unwrap(), new, true, &|_| {})
+            .deploy(
+                &p,
+                store.manifest().unwrap(),
+                new,
+                BTreeMap::new(),
+                true,
+                &|_| {}
+            )
             .is_err()
     );
     assert_eq!(fs::read(root.join("user.txt")).unwrap(), b"private");
@@ -613,4 +629,293 @@ fn rollback_across_entry_case() {
     drop(store);
     rollback::restore(&Project::load(root).unwrap(), false).unwrap();
     assert_eq!(Project::load(root).unwrap().current_version, "v2");
+}
+
+/// 模拟同一份带注释的项目声明，资源补丁须仅改顶层版本值。
+fn mirror_pi(v: u8) -> String {
+    format!(
+        r#"{{"interface_version":2,"name":"demo","github":"x/p","nested":{{"version":"v1"}},/* 备注 */"version":"v{v}","mirrorchyan_rid":"demo-picli","mirrorchyan_multiplatform":true,}}"#
+    )
+}
+
+/// 通过真实 ZIP 校验和整包事务建立可重复使用的镜像基线。
+pub(crate) fn mirror_fixture() -> tempfile::TempDir {
+    let dir = fixture();
+    mirror_full(dir.path(), 1);
+    dir
+}
+
+/// 在项目锁内生成已校验的镜像整包并写入统一安装事务。
+fn mirror_full(root: &Path, v: u8) {
+    let p = Project::load(root).unwrap();
+    let store = Store::open(root).unwrap();
+    let path = store.stage().join("package.zip");
+    let tag = format!("v{v}");
+    let entry = pe(0x8664);
+    let pi = mirror_pi(v);
+    let mut items = vec![
+        ("interface.json", pi.as_bytes()),
+        ("MaaPiCli.exe", entry.as_slice()),
+        ("MaaFramework.dll", entry.as_slice()),
+        ("resource/common", b"same".as_slice()),
+    ];
+    if v == 1 {
+        items.extend([
+            ("old/sub/logo", b"icon".as_slice()),
+            ("resource/task", b"original".as_slice()),
+        ]);
+    } else {
+        items.extend([
+            ("icons/light/logo", b"icon".as_slice()),
+            ("resource/task", b"updated".as_slice()),
+        ]);
+    }
+    write_zip(&path, &items);
+    let dest = store.stage().join("new");
+    let names = package::unpack(&path, &dest, &p, &tag).unwrap();
+    let next = Project::load(&dest).unwrap();
+    let new = store
+        .tree_manifest(&next, Source::Mirrorchyan, names)
+        .unwrap();
+    store
+        .deploy(
+            &p,
+            store.manifest().unwrap(),
+            new,
+            BTreeMap::new(),
+            false,
+            &|_| {},
+        )
+        .unwrap();
+}
+
+/// 制作本地 ZIP，无需访问付费下载链路。
+fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(File::create_new(path).unwrap());
+    for &(name, data) in files {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+/// 按实际签发的版本处理 ZIP，测试时只替换下载步骤。
+fn mirror_patch(root: &Path, files: &[(&str, &[u8])], notify: &impl Fn(Event)) -> Result<()> {
+    let p = Project::load(root)?;
+    let store = Store::open(root)?;
+    let zip = store.stage().join("package.zip");
+    write_zip(&zip, files);
+    store.incremental(&p, "v2", &zip, store.manifest()?, notify)
+}
+
+const RESOURCE_PATCH: &[(&str,&[u8])] = &[
+    ("changes.json",br#"{"added":["icons/light/logo"],"modified":["resource/task"],"deleted":["old/sub/logo"],"added_dir":["icons","icons/light"],"deleted_dir":["old","old/sub"]}"#),
+    ("icons/light/logo", b"icon"),
+    ("resource/task", b"updated"),
+];
+
+/// 同一起点的全量与纯资源增量应生成相同发行清单，并且都可以反向回滚。
+#[test]
+fn mirror_delta_matches_full_and_rolls_back() {
+    let full = mirror_fixture();
+    let delta = mirror_fixture();
+    let start = identity::load(delta.path()).unwrap();
+    assert!(incremental_ready(&Project::load(delta.path()).unwrap()));
+    mirror_full(full.path(), 2);
+    mirror_patch(delta.path(), RESOURCE_PATCH, &|_| {}).unwrap();
+    assert!(!delta.path().join("old").exists());
+    assert!(!delta.path().join("changes.json").exists());
+    assert!(
+        !delta
+            .path()
+            .join(".mpcua/backup/files/resource/common")
+            .exists()
+    );
+    let expected = identity::load(full.path()).unwrap();
+    let actual = identity::load(delta.path()).unwrap();
+    assert_eq!(expected.files, actual.files);
+    assert_eq!(expected.identity, actual.identity);
+    assert_eq!(
+        fs::read_to_string(delta.path().join("interface.json")).unwrap(),
+        mirror_pi(2)
+    );
+    for root in [delta.path(), full.path()] {
+        rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+        assert_eq!(identity::load(root).unwrap().files, start.files);
+        assert!(incremental_ready(&Project::load(root).unwrap()));
+        assert_eq!(fs::read(root.join("old/sub/logo")).unwrap(), b"icon");
+    }
+    assert!(!delta.path().join("icons").exists());
+    rollback::restore(&Project::load(delta.path()).unwrap(), false).unwrap();
+    assert!(!delta.path().join("old").exists());
+    assert_eq!(identity::load(delta.path()).unwrap().files, expected.files);
+}
+
+/// 摘要失配、未知删除、重复新增、跨端和不受管的个人文件均须阻断。
+#[test]
+fn delta_requires_baseline_and_known_paths() {
+    let dir = mirror_fixture();
+    let root = dir.path();
+    let p = Project::load(root).unwrap();
+    for patch in [
+        vec![("changes.json", br#"{"deleted":["user.txt"]}"#.as_slice())],
+        vec![
+            ("changes.json", br#"{"added":["resource/task"]}"#.as_slice()),
+            ("resource/task", b"oops"),
+        ],
+        vec![
+            ("changes.json", br#"{"modified":["user.txt"]}"#.as_slice()),
+            ("user.txt", b"oops"),
+        ],
+        vec![(
+            "changes.json",
+            br#"{"deleted":["MaaFramework.dll"]}"#.as_slice(),
+        )],
+        vec![(
+            "changes.json",
+            br#"{"deleted":["interface.json"]}"#.as_slice(),
+        )],
+        vec![
+            (
+                "changes.json",
+                br#"{"modified":["interface.json"]}"#.as_slice(),
+            ),
+            (
+                "interface.json",
+                br#"{"interface_version":2,"name":"different","version":"v2"}"#,
+            ),
+        ],
+        vec![(
+            "changes.json",
+            br#"{"added_dir":["config/user"]}"#.as_slice(),
+        )],
+    ] {
+        assert!(mirror_patch(root, &patch, &|_| {}).is_err());
+        assert_eq!(Project::load(root).unwrap(), p);
+        assert!(incremental_ready(&p));
+    }
+    fs::write(root.join("resource/common"), b"changed").unwrap();
+    assert!(!incremental_ready(&p));
+    assert!(mirror_patch(root, RESOURCE_PATCH, &|_| {}).is_err());
+    assert_eq!(fs::read(root.join("user.txt")).unwrap(), b"private");
+    assert_eq!(fs::read(root.join("resource/common")).unwrap(), b"changed");
+}
+
+/// 增量同样使用提交点前恢复机制，目录变更也应撤销。
+#[test]
+fn interrupted_incremental_restores_directories() {
+    let dir = mirror_fixture();
+    let root = dir.path();
+    let result = std::panic::catch_unwind(|| {
+        mirror_patch(root, RESOURCE_PATCH, &|event| {
+            if matches!(event, Event::Step(6)) {
+                panic!("interrupt delta")
+            }
+        })
+    });
+    assert!(result.is_err());
+    assert!(recover(root).unwrap());
+    assert!(!root.join("icons").exists());
+    assert!(root.join("old/sub/logo").is_file());
+    assert_eq!(fs::read(root.join("resource/task")).unwrap(), b"original");
+}
+
+/// 清单可省略没有变化的类别，归属不明的用户文件不能被清理。
+#[test]
+fn modified_only_and_external_files() {
+    let dir = mirror_fixture();
+    let root = dir.path();
+    let patch: [(&str, &[u8]); 2] = [
+        ("changes.json", br#"{"modified":["resource/task"]}"#),
+        ("resource/task", b"updated"),
+    ];
+    mirror_patch(root, &patch, &|_| {}).unwrap();
+    assert!(root.join("old/sub/logo").is_file());
+    rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+    fs::write(root.join("old/sub/my-file"), b"personal").unwrap();
+    mirror_patch(root, RESOURCE_PATCH, &|_| {}).unwrap();
+    assert_eq!(fs::read(root.join("old/sub/my-file")).unwrap(), b"personal");
+}
+
+/// 新文件在备份前被外部程序创建时，不能覆盖用户刚写入的内容。
+#[test]
+fn incremental_added_after_planning() {
+    let dir = mirror_fixture();
+    let root = dir.path();
+    let patch: [(&str, &[u8]); 2] = [
+        ("changes.json", br#"{"added":["later"]}"#),
+        ("later", b"update"),
+    ];
+    let result = mirror_patch(root, &patch, &|event| {
+        if matches!(event, Event::Step(4)) {
+            fs::write(root.join("later"), b"new user data").unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(root.join("later")).unwrap(), b"new user data");
+}
+
+/// 已核验的 UI 旁加装 CLI 时，增量包不能以新增或删除为名替换用户入口。
+#[test]
+fn incremental_keeps_external_cli() {
+    let dir = mirror_fixture();
+    let root = dir.path();
+    let mut ui = pe(0x8664);
+    ui[156..158].copy_from_slice(&2u16.to_le_bytes());
+    ui.extend_from_slice(b"mxu_lib::");
+    fs::create_dir(root.join("maafw")).unwrap();
+    fs::write(root.join("maafw/MaaFramework.dll"), pe(0x8664)).unwrap();
+    fs::write(root.join("MXU.exe"), ui).unwrap();
+    let p = Project::load(root).unwrap();
+    assert_eq!(p.client.as_deref(), Some("MXU"));
+    let mut m = identity::load(root).unwrap();
+    m.identity = Some(Identity::new(&p, Source::Mirrorchyan).unwrap());
+    m.files.remove("MaaPiCli.exe");
+    m.files.remove("MaaFramework.dll");
+    for name in ["maafw/MaaFramework.dll", "MXU.exe"] {
+        m.files
+            .insert(name.into(), download::hash(&root.join(name)).unwrap());
+    }
+    save(&root.join(STATE).join("manifest.json"), &m).unwrap();
+    assert!(incremental_ready(&p));
+    assert!(
+        mirror_patch(
+            root,
+            &[("changes.json", br#"{"deleted":["MaaPiCli.exe"]}"#)],
+            &|_| {}
+        )
+        .is_err()
+    );
+    assert!(
+        mirror_patch(
+            root,
+            &[
+                ("changes.json", br#"{"added":["MaaPiCli.exe"]}"#),
+                ("MaaPiCli.exe", b"other")
+            ],
+            &|_| {}
+        )
+        .is_err()
+    );
+    mirror_patch(root, RESOURCE_PATCH, &|_| {}).unwrap();
+    assert_eq!(fs::read(root.join("MaaPiCli.exe")).unwrap(), pe(0x8664));
+}
+
+/// 首次纯 CLI 更新仅在确实要替换来源不明的文件时要求原包。
+#[test]
+fn verify_first_cli_replacement() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let mut old = Manifest::default();
+    let mut new = Manifest::default();
+    let entry = p.require_entry().unwrap();
+    let hash = download::hash(&p.root.join(entry)).unwrap();
+    new.files.insert(entry.into(), hash.clone());
+    assert_eq!(unverified_cli(&p, &old, &new).unwrap(), None);
+    new.files.insert(entry.into(), "a".repeat(64));
+    assert_eq!(unverified_cli(&p, &old, &new).unwrap(), Some(entry));
+    old.files.insert(entry.into(), hash);
+    assert_eq!(unverified_cli(&p, &old, &new).unwrap(), None);
 }

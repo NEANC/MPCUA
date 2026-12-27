@@ -150,18 +150,6 @@ impl Release {
             },
         }
     }
-
-    /// 通过仓库和文件名精确选中手动列表中的附件。
-    pub fn select_from(&self, repo: &str, name: &str) -> Result<&Asset> {
-        let mut found = self
-            .assets
-            .iter()
-            .filter(|asset| asset.repo == repo && asset.name == name && asset.downloadable());
-        match (found.next(), found.next()) {
-            (Some(asset), None) => Ok(asset),
-            _ => Err(Error::new(5, "指定仓库中的发行包不存在、不可安装或不唯一")),
-        }
-    }
 }
 
 /// 校验显式代理地址，拒绝 URL 中的用户信息。
@@ -299,7 +287,7 @@ impl Provider {
         self.check(p, source, channel, warnings)
     }
 
-    /// 复用已验证整包或为所选版本授权，包验证错误不触发回退。
+    /// 复用已验证授权包或为所选版本授权，增量回退沿用原标签。
     pub fn resolve(
         &self,
         p: &Project,
@@ -342,6 +330,24 @@ impl Provider {
                     .by_tag(p, &expected_tag)
                     .map_err(|error| fallback_error(error, warnings));
             }
+            if let Some(asset) = authorized.assets.first()
+                && asset.incremental_from.is_some()
+            {
+                let baseline_ok = asset.reason.is_none()
+                    && crate::install::incremental_ready(p)
+                    && asset.incremental_from.as_deref() == Some(p.current_version.as_str());
+                if baseline_ok {
+                    return Ok(Self::bind_mirror_asset(p, authorized));
+                }
+                let error = Error::new(7, "增量包没有与当前安装匹配的可信基线");
+                if source != Source::Auto {
+                    return Err(error);
+                }
+                warnings.push(error);
+                return self
+                    .by_tag(p, &expected_tag)
+                    .map_err(|error| fallback_error(error, warnings));
+            }
             let hash = authorized.select(None)?.checked_hash()?.to_owned();
             if crate::install::trusted_mirror(p) {
                 return Ok(Self::bind_mirror_asset(p, authorized));
@@ -375,10 +381,26 @@ impl Provider {
             return Ok(github);
         }
         if source == Source::Mirrorchyan {
-            return Err(Error::new(11, "下载镜像整包需要 CDK"));
+            return Err(Error::new(11, "使用 MirrorChyan 下载需要 CDK"));
         }
         self.by_tag(p, &r.tag)
             .map_err(|e| fallback_error(e, warnings))
+    }
+
+    /// 复用已经授权的镜像资产，不会重新请求签名下载链接。
+    pub fn confirmed_mirror(&self, p: &Project, r: &Release) -> Result<Option<Asset>> {
+        if r.source != Source::Mirrorchyan || r.assets.is_empty() {
+            return Ok(None);
+        }
+        let confirmed = self.resolve(
+            p,
+            r.clone(),
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "",
+            &mut Vec::new(),
+        )?;
+        Ok(Some(confirmed.select(None)?.clone()))
     }
 
     /// 将已通过同版核验的镜像包绑定到当前客户端和架构。

@@ -672,19 +672,14 @@ fn startup_without_mirror() {
     );
 }
 
-/// 启动收到增量时仅保留版本信息，安装时须按原标签重新获取整包。
+/// 启动收到没有可信基线的增量时，自动模式回退同标签 GitHub 且不重复授权。
 #[test]
-fn startup_patch_never_installed_as_full() {
+fn startup_patch_without_baseline_falls_back_without_reauthorization() {
     let (api, sent) = server(vec![
         (
             200,
             "",
             json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","url":"https://cdn.example/patch","sha256":"b".repeat(64)}}),
-        ),
-        (
-            200,
-            "",
-            json!({"code":0,"data":{"version_name":"v2","update_type":"full","url":"https://cdn.example/full","sha256":"a".repeat(64)}}),
         ),
         (
             200,
@@ -702,7 +697,7 @@ fn startup_patch_never_installed_as_full() {
             &mut warnings,
         )
         .unwrap();
-    assert!(release.assets.is_empty());
+    assert!(!release.assets[0].downloadable());
     let ready = api
         .resolve(
             &demo(),
@@ -713,9 +708,118 @@ fn startup_patch_never_installed_as_full() {
             &mut warnings,
         )
         .unwrap();
-    assert_eq!(ready.select(None).unwrap().url, "https://cdn.example/full");
-    assert!(sent.lock().unwrap()[1].contains("current_version=&cdk=secret"));
-    assert!(warnings.is_empty());
+    assert_eq!(ready.source, Source::Github);
+    assert_eq!(ready.select(None).unwrap().url, "https://github.com/full");
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("current_version=v1.0&cdk=secret"));
+    assert!(requests[1].contains("/releases/tags/v2 "));
+    assert_eq!(warnings.len(), 1);
+}
+
+/// 显式镜像模式拒绝没有可信基线的增量授权。
+#[test]
+fn startup_patch_without_baseline_rejected_in_mirror_mode() {
+    let (api, sent) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","incremental_from":"v1.0","url":"https://cdn.example/patch","sha256":"b".repeat(64),"filesize":100}}),
+    )]);
+    let mut warnings = vec![];
+    let release = api
+        .check_for_startup(
+            &demo(),
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut warnings,
+        )
+        .unwrap();
+    assert!(
+        api.resolve(
+            &demo(),
+            release,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut warnings,
+        )
+        .is_err()
+    );
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+/// 可信镜像基线只授权一次，并且增量来源必须精确匹配当前版本。
+#[test]
+fn startup_patch_uses_matching_trusted_baseline() {
+    let fixture = crate::install::tests::mirror_fixture();
+    let project = Project::load(fixture.path()).unwrap();
+    let (api, sent) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","url":"https://cdn.example/patch","sha256":"b".repeat(64),"filesize":100}}),
+    )]);
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap();
+    assert_eq!(release.assets[0].incremental_from.as_deref(), Some("v1"));
+    let confirmed = api.confirmed_mirror(&project, &release).unwrap().unwrap();
+    assert_eq!(confirmed.incremental_from.as_deref(), Some("v1"));
+    let ready = api
+        .resolve(
+            &project,
+            release,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        ready.select(None).unwrap().incremental_from.as_deref(),
+        Some("v1")
+    );
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("current_version=v1&cdk=secret"));
+}
+
+/// 基线不匹配的增量包不得成为可安装候选。
+#[test]
+fn startup_patch_rejects_mismatched_baseline() {
+    let fixture = crate::install::tests::mirror_fixture();
+    let project = Project::load(fixture.path()).unwrap();
+    let (api, _) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","incremental_from":"v0","url":"https://cdn.example/patch","sha256":"b".repeat(64),"filesize":100}}),
+    )]);
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap();
+    assert!(
+        api.resolve(
+            &project,
+            release,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .is_err()
+    );
 }
 
 /// 启动返回的异常整包与正常授权路径一样必须停止，不能触发来源回退。

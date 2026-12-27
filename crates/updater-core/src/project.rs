@@ -251,11 +251,6 @@ fn cli_paths(root: &Path, entries: &[String], has_ui: bool) -> Vec<String> {
 impl Project {
     /// 仅检查本地元数据及入口，永不加载项目 DLL 或启动客户端。
     pub fn load(root: &Path) -> Result<Self> {
-        Self::load_metadata(root)
-    }
-
-    /// 读取 PI、客户端入口和受保护 CLI 路径，不启动目录中的程序。
-    pub fn load_metadata(root: &Path) -> Result<Self> {
         let dir = root
             .canonicalize()
             .map_err(|_| Error::new(3, "项目目录不存在或无法访问"))?;

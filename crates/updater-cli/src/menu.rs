@@ -853,6 +853,51 @@ fn anonymous_mirror_has_no_matched_package() {
     assert!(!status.contains("全量"));
 }
 
+/// CDK 失效后的手选状态必须提示明确重选，不允许静默回退。
+#[test]
+fn stale_selection_status_requires_reselection() {
+    let session = Session {
+        selection_stale: true,
+        ..Session::default()
+    };
+    let release = Release {
+        tag: "v2".into(),
+        prerelease: false,
+        notes: String::new(),
+        source: Source::Github,
+        assets: vec![],
+        expires: None,
+    };
+    let status = selection_status(&session, &release);
+    assert!(status.contains("选包状态失效"));
+    assert!(status.contains("重新选择"));
+}
+
+/// 手选包体状态明确显示全量或增量基线。
+#[test]
+fn package_type_status() {
+    assert_eq!(update_type(None), "全量");
+    assert_eq!(update_type(Some("v1.2")), "增量自 v1.2");
+}
+
+/// 失效的手选包不能继续执行更新。
+#[test]
+fn stale_selection_blocks_update() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("interface.json"),
+        r#"{"interface_version":2,"name":"demo","version":"v1"}"#,
+    )
+    .unwrap();
+    let project = Project::load(dir.path()).unwrap();
+    let mut session = Session {
+        selection_stale: true,
+        ..Session::default()
+    };
+    let error = update(&project, &mut session, None, None).unwrap_err();
+    assert!(error.message.contains("已失效"));
+}
+
 /// 启动查询晚于手动 C 查询完成时，不能覆盖用户刚确认的 CDK 状态。
 #[test]
 fn late_startup_cdk_status_preserves_manual_result() {
@@ -924,11 +969,30 @@ fn update_summary(p: &Project, settings: &Settings, r: &Release) -> Result<()> {
 }
 
 /// 把一次性包体选择绑定到标签、仓库和附件。
-fn choose_package(p: &Project, session: &mut Session, tag: &str) -> Result<()> {
-    let mut assets = Provider::new(&session.settings)?.manual_assets(p, tag)?;
+fn choose_package(
+    p: &Project,
+    session: &mut Session,
+    release: &Release,
+    mirror_release: Option<&Release>,
+) -> Result<()> {
+    let tag = release.tag.as_str();
+    let provider = Provider::new(&session.settings)?;
+    let mirror = mirror_release
+        .filter(|mirror| {
+            !session.authorization_failed && !session.key.is_empty() && mirror.tag == release.tag
+        })
+        .and_then(|mirror| provider.confirmed_mirror(p, mirror).ok().flatten())
+        .filter(|asset| asset.repo == "MirrorChyan" && asset.checked_hash().is_ok());
+    let mut assets = match provider.manual_assets(p, tag) {
+        Ok(assets) => assets,
+        Err(_) if mirror.is_some() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    if let Some(mirror) = mirror {
+        assets.push(mirror);
+    }
     assets.sort_by_key(|asset| {
         let supported = asset.reason.is_none()
-            && asset.incremental_from.is_none()
             && asset.checked_hash().is_ok()
             && asset.architecture.as_ref().is_none_or(|architecture| {
                 Some(architecture.as_str()) == p.architecture.as_deref()
@@ -963,22 +1027,18 @@ fn choose_package(p: &Project, session: &mut Session, tag: &str) -> Result<()> {
             println!("  当前范围    {}–{} / {}", start + 1, end, assets.len());
         }
         if assets.is_empty() {
-            println!("\n  此标签没有可展示的 GitHub 包体。");
+            println!("\n  此标签没有可展示的 GitHub 或 MirrorChyan 包体。");
         }
         for (i, asset) in assets.iter().enumerate().skip(start).take(page_size) {
             let reason = asset.reason.as_deref();
             let architecture_matches = asset.architecture.as_ref().is_none_or(|architecture| {
                 Some(architecture.as_str()) == p.architecture.as_deref()
             });
-            let available = reason.is_none()
-                && asset.incremental_from.is_none()
-                && architecture_matches
-                && asset.checked_hash().is_ok();
+            let available =
+                reason.is_none() && architecture_matches && asset.checked_hash().is_ok();
             let needs_identity_check = asset.client.is_none() && reason.is_none();
             let marker = session.selection.as_ref().is_some_and(|selected| {
-                selected.tag == tag
-                    && selected.asset.repo == asset.repo
-                    && selected.asset.name == asset.name
+                !session.selection_stale && selected.tag == tag && &selected.asset == asset
             });
             let client = asset.client.as_deref().unwrap_or("未标记");
             println!(
@@ -987,11 +1047,7 @@ fn choose_package(p: &Project, session: &mut Session, tag: &str) -> Result<()> {
                 asset.name,
                 asset.repo,
                 client,
-                if asset.incremental_from.is_some() {
-                    "增量（暂不支持）"
-                } else {
-                    "全量"
-                },
+                update_type(asset.incremental_from.as_deref()),
                 download_size(asset.size),
                 if marker {
                     "  已选"
@@ -1002,7 +1058,7 @@ fn choose_package(p: &Project, session: &mut Session, tag: &str) -> Result<()> {
                 } else if asset.client.as_deref() == p.client.as_deref() {
                     "  推荐"
                 } else {
-                    ""
+                    "  切换客户端，须确认"
                 }
             );
             if let Some(reason) = reason {
@@ -1021,6 +1077,7 @@ fn choose_package(p: &Project, session: &mut Session, tag: &str) -> Result<()> {
             "0" | "" => return Ok(()),
             "a" => {
                 session.selection = None;
+                session.selection_stale = false;
                 return Ok(());
             }
             "p" if page_number > 0 => page_number -= 1,
@@ -1033,9 +1090,6 @@ fn choose_package(p: &Project, session: &mut Session, tag: &str) -> Result<()> {
                     .filter(|i| *i >= start && *i < end)
                     .and_then(|i| assets.get(i))
                     .ok_or_else(|| Error::new(5, "请输入当前页显示的包体编号"))?;
-                if selected.incremental_from.is_some() {
-                    return Err(Error::new(7, "目前只支持手动选择全量发行包"));
-                }
                 if selected.architecture.as_ref().is_some_and(|architecture| {
                     Some(architecture.as_str()) != p.architecture.as_deref()
                 }) {
@@ -1046,23 +1100,34 @@ fn choose_package(p: &Project, session: &mut Session, tag: &str) -> Result<()> {
                     tag: tag.to_owned(),
                     asset: selected.clone(),
                 });
+                session.selection_stale = false;
                 return Ok(());
             }
         }
     }
 }
 
-/// 汇总指定版本实际能自动选择的来源和完整包体。
+/// 按附件信息展示实际来源与更新类型。
+fn asset_status(asset: &updater_core::provider::Asset, fallback: Source) -> String {
+    let source_name = if asset.repo == "MirrorChyan" {
+        "MirrorChyan"
+    } else {
+        source(fallback)
+    };
+    let update_type = update_type(asset.incremental_from.as_deref());
+    format!("{source_name} · {update_type} · {}", asset.name)
+}
+
+/// 根据包体基线明确区分全量和增量更新。
+fn update_type(incremental_from: Option<&str>) -> String {
+    incremental_from.map_or_else(|| "全量".into(), |base| format!("增量自 {base}"))
+}
+
+/// 汇总指定版本实际能自动选择的来源和发行包。
 fn release_package_status(release: &Release) -> String {
     let source_name = source(release.source);
     match release.select(None) {
-        Ok(asset) if release.source == Source::Mirrorchyan => {
-            format!(
-                "{} · MirrorChyan · 全量候选待核验 · {}",
-                release.tag, asset.name
-            )
-        }
-        Ok(asset) => format!("{} · {} · 全量 · {}", release.tag, source_name, asset.name),
+        Ok(asset) => format!("{} · {}", release.tag, asset_status(asset, release.source)),
         Err(_) if release.assets.is_empty() && release.source == Source::Mirrorchyan => {
             format!("{} · MirrorChyan 匿名查版 · 尚未取得下载包", release.tag)
         }
@@ -1080,18 +1145,33 @@ fn release_package_status(release: &Release) -> String {
 /// 显示主菜单当前包体结果，并保留 CDK 刷新前明确选择的内容。
 fn package_status(session: &Session, latest: &Latest) -> String {
     let selected = session.selection.as_ref();
+    if session.selection_stale {
+        return selected.map_or_else(
+            || "选包状态失效，请按 [9] 重新选择包体".into(),
+            |selection| {
+                format!(
+                    "手选包体失效 · {} · {} · 按 [9] 重选或 [A] 自动匹配",
+                    selection.tag,
+                    asset_status(&selection.asset, Source::Github)
+                )
+            },
+        );
+    }
     match latest {
         Latest::Ready { release, .. } => {
             if let Some(selected) = selected {
                 if selected.tag == release.tag {
                     format!(
-                        "{} · 手选 GitHub · 全量 · {}",
-                        selected.tag, selected.asset.name
+                        "手选 {} · {}",
+                        selected.tag,
+                        asset_status(&selected.asset, Source::Github)
                     )
                 } else {
                     format!(
-                        "手选 {} · GitHub · 全量 · {}（最新版本 {}）",
-                        selected.tag, selected.asset.name, release.tag
+                        "手选 {} · {}（最新版本 {}）",
+                        selected.tag,
+                        asset_status(&selected.asset, Source::Github),
+                        release.tag
                     )
                 }
             } else {
@@ -1102,8 +1182,9 @@ fn package_status(session: &Session, latest: &Latest) -> String {
             || format!("无匹配包 · 检查失败：{error}"),
             |selection| {
                 format!(
-                    "手选 {} · GitHub · 全量 · {}（最新版本查询失败）",
-                    selection.tag, selection.asset.name
+                    "手选 {} · {}（最新版本查询失败）",
+                    selection.tag,
+                    asset_status(&selection.asset, Source::Github)
                 )
             },
         ),
@@ -1111,8 +1192,9 @@ fn package_status(session: &Session, latest: &Latest) -> String {
             || "自动匹配检查中，尚无包体结果".into(),
             |selection| {
                 format!(
-                    "手选 {} · GitHub · 全量 · {}（自动匹配检查中）",
-                    selection.tag, selection.asset.name
+                    "手选 {} · {}（自动匹配检查中）",
+                    selection.tag,
+                    asset_status(&selection.asset, Source::Github)
                 )
             },
         ),
@@ -1121,13 +1203,26 @@ fn package_status(session: &Session, latest: &Latest) -> String {
 
 /// 指定版本页清楚显示自动匹配结果或保留的手选内容。
 fn selection_status(session: &Session, release: &Release) -> String {
+    if session.selection_stale {
+        return session.selection.as_ref().map_or_else(
+            || "选包状态失效，请按 [9] 重新选择包体".into(),
+            |selected| {
+                format!(
+                    "手选包体失效 · {} · {} · 请按 [9] 重选或恢复自动匹配",
+                    selected.tag,
+                    asset_status(&selected.asset, Source::Github)
+                )
+            },
+        );
+    }
     session.selection.as_ref().map_or_else(
         || release_package_status(release),
         |selected| {
             if selected.tag == release.tag {
                 format!(
-                    "{} · 手选 GitHub · 全量 · {}",
-                    selected.tag, selected.asset.name
+                    "手选 {} · {}",
+                    selected.tag,
+                    asset_status(&selected.asset, Source::Github)
                 )
             } else {
                 format!(
@@ -1140,7 +1235,18 @@ fn selection_status(session: &Session, release: &Release) -> String {
 }
 
 /// 执行更新复用启动检查结果，只有指定版本允许降级。
-fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Result<()> {
+fn update(
+    p: &Project,
+    session: &mut Session,
+    latest: Option<&Release>,
+    mirror_release: Option<&Release>,
+) -> Result<()> {
+    if session.selection_stale {
+        return Err(Error::new(
+            5,
+            "手选包体已失效，请按 [9] 重新选择或恢复自动匹配",
+        ));
+    }
     let provider = Provider::new(&session.settings)?;
     let r = if let Some(r) = latest {
         let manually_selected = session
@@ -1174,7 +1280,9 @@ fn update(p: &Project, session: &mut Session, latest: Option<&Release>) -> Resul
             {
                 "1" => break,
                 "2" => full_notes(&r)?,
-                "9" => choose_package(p, session, &r.tag)?,
+                "9" => {
+                    choose_package(p, session, &r, mirror_release)?;
+                }
                 "0" => return Ok(()),
                 _ => result_page("指定版本", || println!("请输入菜单编号。")),
             }
@@ -1224,8 +1332,9 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
     if source_changed && let Err(e) = install::save_settings(&p, &settings) {
         result_page("设置未保存", || eprintln!("设置仅本次运行有效。{e}"));
     }
+    let use_credentials = p.mirror_enabled && !install::pending(&p.root)?;
     let mut session = Session {
-        key: if p.mirror_enabled {
+        key: if use_credentials {
             key
         } else {
             Default::default()
@@ -1234,7 +1343,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         ..Default::default()
     };
     #[cfg(windows)]
-    if session.key.is_empty() && p.mirror_enabled {
+    if session.key.is_empty() && use_credentials {
         match install::credentials::load(&p) {
             Ok(Some(key)) => {
                 session.key = key;
@@ -1253,7 +1362,10 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         let s = &session.settings;
         let previous = (s.source, s.channel);
         let backup = match rollback::info(&p.root) {
-            Ok(Some(b)) => b.version,
+            Ok(Some(b)) => b.client.map_or_else(
+                || b.version.clone(),
+                |client| format!("{client} {}", b.version),
+            ),
             Ok(None) => "无".into(),
             Err(e) => e.message,
         };
@@ -1270,7 +1382,12 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         } else {
             ("CDK 不可用", "")
         };
-        let package_line = package_status(&session, &latest);
+        let mut package_line = package_status(&session, &latest);
+        if !p.cli_paths.is_empty()
+            && install::protected_paths(&p).is_ok_and(|paths| !paths.is_empty())
+        {
+            package_line.push_str("\n  外加 CLI    已识别，将原地保留");
+        }
         // 小窗口里合并短行，给回车留一行，避免旧版控制台把菜单顶部推入历史。
         let compact = terminal_rows().is_some_and(|rows| rows < 30);
         let (gap, next) = if compact { ("", "  ") } else { ("\n", "\n") };
@@ -1308,9 +1425,10 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             return Ok(());
         }
         if matches!(choice.as_str(), "u" | "2" | "3" | "f") && install::recover(&p.root)? {
-            p = Project::load(&p.root)?;
-            session.selection = None;
-            latest = Latest::check(&p, &session.settings, "");
+            result_page("中断恢复完成", || {
+                println!("已恢复安装状态，请核对客户端和版本后重新选择操作。")
+            });
+            return run(Project::load(&p.root)?, Default::default());
         }
         clear_screen();
         let mut cdk_changed = false;
@@ -1328,7 +1446,12 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
                     Latest::Ready { release, .. } if choice == "1" => {
                         update_summary(&p, &session.settings, release)
                     }
-                    Latest::Ready { release, .. } => update(&p, &mut session, Some(release)),
+                    Latest::Ready { release, .. } => update(
+                        &p,
+                        &mut session,
+                        Some(release),
+                        (release.source == Source::Mirrorchyan).then_some(release),
+                    ),
                     Latest::Failed { error, .. } => {
                         result_page("检查更新失败", || println!("错误：{error}"));
                         Ok(())
@@ -1341,7 +1464,21 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
                     }
                 }
             }
-            "2" => update(&p, &mut session, None),
+            "2" => {
+                let mirror_release = match &latest {
+                    Latest::Ready { release, .. } if release.source == Source::Mirrorchyan => {
+                        Some(release)
+                    }
+                    _ => None,
+                };
+                // 指定版本页面有独立的临时选择，退出后恢复主菜单的原选择。
+                let home = session.selection.take();
+                let stale = std::mem::take(&mut session.selection_stale);
+                let result = update(&p, &mut session, None, mirror_release);
+                session.selection = home;
+                session.selection_stale = stale;
+                result
+            }
             "f" => repair(&p, &mut session),
             "9" => {
                 if latest.failed() {
@@ -1349,7 +1486,12 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
                 }
                 latest.poll(Duration::from_secs(3));
                 match &latest {
-                    Latest::Ready { release, .. } => choose_package(&p, &mut session, &release.tag),
+                    Latest::Ready { release, .. } => choose_package(
+                        &p,
+                        &mut session,
+                        release,
+                        (release.source == Source::Mirrorchyan).then_some(release),
+                    ),
                     Latest::Failed { error, .. } => {
                         Err(Error::new(error.code, error.message.clone()))
                     }
@@ -1401,8 +1543,20 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         }
         if next.current_version != p.current_version {
             session.selection = None;
+            session.selection_stale = false;
         }
         let s = &session.settings;
+        if (cdk_changed
+            || choice == "x"
+            || session.startup_link_failed
+            || previous != (s.source, s.channel))
+            && session
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.asset.repo == "MirrorChyan")
+        {
+            session.selection_stale = true;
+        }
         if session.startup_link_failed
             || cdk_changed
             || choice == "x"

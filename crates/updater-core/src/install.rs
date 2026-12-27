@@ -2,7 +2,7 @@
 #[cfg(windows)]
 pub mod credentials;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 use crate::{
     Error, Project, Result, download, package,
     project::linked,
@@ -21,8 +21,10 @@ use tempfile::NamedTempFile;
 const STATE: &str = ".mpcua";
 const LEGACY: &str = ".maa-updater";
 mod identity;
+mod incremental;
 use identity::{Hashes, Identity, Manifest, conflict, protected, verify_files};
 pub use identity::{protected_paths, repair_project, trusted_mirror};
+pub use incremental::incremental_ready;
 
 pub struct Switch {
     pub from: String,
@@ -53,6 +55,11 @@ pub(crate) struct Snapshot {
     applies_to: Option<Identity>,
     #[serde(default)]
     protected: Hashes,
+    #[serde(default)]
+    directories: BTreeMap<String, bool>,
+    // 仅用于将预检结果与实际捕获的原件比对，不随备份持久化。
+    #[serde(skip)]
+    observed: BTreeMap<String, Option<String>>,
     // None 标记当时不存在的文件，回滚时只删除这些新增文件。
     files: BTreeMap<String, Option<String>>,
 }
@@ -349,10 +356,16 @@ impl Store {
             manifest: previous,
             applies_to: target.manifest.identity.clone(),
             protected: target.protected.clone(),
+            directories: BTreeMap::new(),
             files: BTreeMap::new(),
+            observed: BTreeMap::new(),
         };
         if snap.manifest.identity.is_none() && p.entry.is_some() {
             snap.manifest.identity = Some(Identity::new(p, Source::Auto)?);
+        }
+        for name in target.directories.keys() {
+            snap.directories
+                .insert(name.clone(), guarded(&self.root, name)?.is_dir());
         }
         for name in names {
             let original = guarded(&self.root, &name)?;
@@ -366,6 +379,13 @@ impl Store {
             } else {
                 None
             };
+            if target
+                .observed
+                .get(&name)
+                .is_some_and(|expected| expected != &hash)
+            {
+                return Err(Error::new(8, format!("文件在预检后发生变化：{name}")));
+            }
             snap.files.insert(name, hash);
         }
         save(&before.join("record.json"), &snap)?;
@@ -376,6 +396,15 @@ impl Store {
     fn validate(&self, target: &Snapshot, from: &Path) -> Result<()> {
         if !regular(from)? {
             return Err(Error::new(9, "恢复文件目录不存在"));
+        }
+        for name in target.directories.keys() {
+            let dir = guarded(&self.root, name)?;
+            if package::protected(name)
+                || conflict(&target.protected, name)
+                || (dir.exists() && !dir.is_dir())
+            {
+                return Err(Error::new(8, format!("目录与本地文件冲突：{name}")));
+            }
         }
         let mut max = 0;
         for (name, hash) in &target.files {
@@ -395,6 +424,15 @@ impl Store {
         let staging = self.stage();
         let fresh = from == staging.join("new");
         for (name, hash) in &target.files {
+            if hash.is_none() {
+                let path = guarded(&self.root, name)?;
+                if !current(&path) && path.try_exists().map_err(disk)? {
+                    fs::remove_file(path).map_err(disk)?;
+                }
+            }
+        }
+        incremental::apply_directories(&self.root, &target.directories)?;
+        for (name, hash) in target.files.iter().filter(|(_, hash)| hash.is_some()) {
             let path = guarded(&self.root, name)?;
             if current(&path) {
                 if let Some(h) = hash
@@ -421,8 +459,6 @@ impl Store {
                     io::copy(&mut File::open(src).map_err(disk)?, &mut file).map_err(disk)?;
                     file.persist(path).map_err(|e| disk(e.error))?;
                 }
-            } else if path.try_exists().map_err(disk)? {
-                fs::remove_file(path).map_err(disk)?;
             }
         }
         if let Some(next) = own {
@@ -439,6 +475,12 @@ impl Store {
                 download::verify(&path, h)?
             } else if path.try_exists().map_err(disk)? && !current(&path) {
                 return Err(Error::new(8, "旧文件清理失败"));
+            }
+        }
+        for (name, exists) in &target.directories {
+            let path = guarded(&self.root, name)?;
+            if *exists && !path.is_dir() {
+                return Err(Error::new(8, format!("目标目录缺失：{name}")));
             }
         }
         verify_files(&self.root, &target.protected)?;
@@ -477,7 +519,7 @@ impl Store {
         next.current_version = tag.into();
         let new = self.tree_manifest(&next, Source::Github, files)?;
         let old = self.manifest()?;
-        self.full(p, old, new, false, notify)
+        self.deploy(p, old, new, BTreeMap::new(), false, notify)
     }
 
     /// 构造完整受管清单，变更集另行计算。
@@ -495,11 +537,12 @@ impl Store {
     }
 
     /// 在备份前比较本地文件，仅将会写入或移除的路径纳入事务。
-    fn full(
+    fn deploy(
         &self,
         p: &Project,
         mut old: Manifest,
         mut new: Manifest,
+        directories: BTreeMap<String, bool>,
         repair: bool,
         notify: &impl Fn(Event),
     ) -> Result<()> {
@@ -510,6 +553,7 @@ impl Store {
         }
         let keep = protected(p, &old)?;
         let mut changes = BTreeMap::new();
+        let mut observed = BTreeMap::new();
         let mut new_names = std::collections::HashSet::new();
         let previous: BTreeMap<_, _> = old
             .files
@@ -541,6 +585,7 @@ impl Store {
                     format!("切换将覆盖来源不明或已修改的文件：{name}"),
                 ));
             }
+            observed.insert(name.clone(), actual);
             changes.insert(name.clone(), Some(hash.clone()));
         }
         new.files.retain(|name, _| !conflict(&keep, name));
@@ -560,6 +605,7 @@ impl Store {
                 && !name.eq_ignore_ascii_case("MaaUpdater.exe")
                 && !repair
             {
+                observed.insert(name.clone(), Some(old.files[name].clone()));
                 changes.insert(name.clone(), None);
             }
         }
@@ -569,8 +615,10 @@ impl Store {
             created: 0,
             manifest: new,
             files: changes,
+            observed,
             applies_to: None,
             protected: keep,
+            directories,
         };
         self.change(p, &target, &from, notify, repair, old)
     }
@@ -770,6 +818,14 @@ fn fetch_checked(
     download::verify(path, hash)
 }
 
+/// 原版只能从当前客户端的精确标签中唯一选出。
+fn original_asset(p: &Project, settings: &Settings) -> Result<Asset> {
+    let release = crate::provider::Provider::new(settings)?.by_tag(p, &p.current_version)?;
+    let original = release.select(None)?;
+    original.checked_hash()?;
+    Ok(original.clone())
+}
+
 /// 首次切换仅接管与旧版原包逐字节一致的文件，保留用户加装内容。
 fn original_manifest(
     p: &Project,
@@ -810,6 +866,27 @@ fn require_baseline(p: &Project, old: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// 找出整包将替换且旧清单无法证明归属的纯 CLI 文件。
+fn unverified_cli<'a>(p: &'a Project, old: &Manifest, new: &Manifest) -> Result<Option<&'a str>> {
+    if p.client.as_deref() != Some("PiCLI") {
+        return Ok(None);
+    }
+    for name in &p.cli_paths {
+        if old.files.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if let Some((_, hash)) = new
+            .files
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            && download::verify(&guarded(&p.root, name)?, hash).is_err()
+        {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// 在项目锁内重新验证已选目标，跨客户端安装必须经 TUI 的独立确认。
 pub fn install_with(
     p: &Project,
@@ -845,12 +922,27 @@ pub fn install_with(
     {
         return Err(Error::new(7, "发行包与项目仓库不匹配"));
     }
-    if asset.incremental_from.is_some() {
-        return Err(Error::new(7, "尚未确认增量基线，请使用全量包"));
+    if let Some(from) = &asset.incremental_from
+        && (source != Source::Mirrorchyan
+            || repair
+            || from != &p.current_version
+            || asset.client != p.client
+            || asset.architecture != p.architecture
+            || !version::newer(tag, &p.current_version)?
+            || !incremental_ready(p))
+    {
+        return Err(Error::new(
+            7,
+            "增量包的来源、客户端或起始版本已失效，请重新选包",
+        ));
     }
     notify(Event::Step(1));
     fetch_checked(asset, source, settings, &path, notify)?;
     notify(Event::Step(3));
+    if asset.incremental_from.is_some() {
+        verify_files(&p.root, &keep)?;
+        return store.incremental(p, tag, &path, old, notify);
+    }
     let dest = stage.join("new");
     let files = package::extract(&path, &dest)?;
     if files
@@ -860,6 +952,14 @@ pub fn install_with(
         return Err(Error::new(7, "全量包不能含有增量清单"));
     }
     let next = package::inspect(&dest, p, tag)?;
+    if source == Source::Mirrorchyan
+        && (next.rid != p.rid || next.repo != p.repo || next.multiplatform != p.multiplatform)
+    {
+        return Err(Error::new(
+            7,
+            "镜像包对应的仓库或资源声明已变化，请核实 GitHub 整包",
+        ));
+    }
     if source == Source::Github && !asset.repo.eq_ignore_ascii_case(&next.repo) {
         return Err(Error::new(7, "包内仓库与所选仓库不一致"));
     }
@@ -879,11 +979,7 @@ pub fn install_with(
                 require_baseline(p, &old)?;
                 None
             } else {
-                let release =
-                    crate::provider::Provider::new(settings)?.by_tag(p, &p.current_version)?;
-                let original = release.select(None)?.clone();
-                original.checked_hash()?;
-                Some(original)
+                Some(original_asset(p, settings)?)
             };
         confirm(&Switch {
             from: p.client.clone().unwrap(),
@@ -907,5 +1003,14 @@ pub fn install_with(
     }
     verify_files(&p.root, &keep)?;
     let new = store.tree_manifest(&next, source, files)?;
-    store.full(&current, old, new, repair, notify)
+    if !repair && p.client == next.client && unverified_cli(p, &old, &new)?.is_some() {
+        let original = original_asset(p, settings)?;
+        old = original_manifest(p, &original, settings, &stage, notify)?;
+        if let Some(name) = unverified_cli(p, &old, &new)? {
+            return Err(Error::new(8, format!("原包无法证明 CLI 文件归属：{name}")));
+        }
+        // 首次普通升级不推断旧版的删除项。
+        old.files.retain(|name, _| new.files.contains_key(name));
+    }
+    store.deploy(&current, old, new, BTreeMap::new(), repair, notify)
 }

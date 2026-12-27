@@ -76,7 +76,7 @@ pub fn preview(p: &Project, r: &Release) {
         )
     }
     if r.source == Source::Github && r.assets.is_empty() {
-        println!("  未找到 Windows x64 CLI 完整包")
+        println!("  未找到匹配当前客户端的 Windows x64 整包")
     }
     let summary = short_notes(&r.notes);
     if !summary.is_empty() {
