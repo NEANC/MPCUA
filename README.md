@@ -2,11 +2,11 @@
 
 MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外部更新器。它由 Rust 编写，单文件运行，一次管理一个目录。无需 Python、管理员权限或 `config.ini`，项目目录需可写。
 
-需要更新 MaaAshArms 桌面版时，请使用 [Temporary/MaaAshArms 分支的专用更新器](https://github.com/NEANC/MPCUA/tree/Temporary/MaaAshArms)。
+如需原有的 MaaAshArms 定制交互，可继续使用 [Temporary/MaaAshArms 分支的专用更新器](https://github.com/NEANC/MPCUA/tree/Temporary/MaaAshArms)。
 
 ## 快速开始
 
-将 `MaaUpdater.exe` 放在 `interface.json` 和 `MaaPiCli.exe` 旁边，M9A 使用 `M9A.exe`。双击后自动检查新版本，安装前请先退出项目客户端。找不到项目时，窗口会给出放置说明，按键后退出。
+将 `MaaUpdater.exe` 放在 `interface.json` 和客户端入口所在目录。更新器会识别已安装的客户端，无需固定使用 `MaaPiCli.exe`。双击后自动检查新版本，安装前请先退出项目客户端。找不到项目时，窗口会给出放置说明，按键后退出。
 
 | 快捷键 | 操作 |
 | --- | --- |
@@ -14,9 +14,10 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 | `2` / `3` | 浏览 GitHub 发行版或输入标签 / 从本地备份回滚 |
 | `4` / `6` / `7` | 设置 GitHub 代理 / 选择更新频道 / 设置 GitHub 下载线程数 |
 | `5` / `C` / `X` | 配置或更换 CDK / 查询状态 / 清除本项目的 CDK，仅在项目支持镜像时启用 |
-| `8` / `R` / `0` | 查看项目信息 / 恢复默认设置 / 返回或退出 |
+| `8` / `9` / `F` | 查看项目信息 / 选择发行包 / 修复当前版本 |
+| `R` / `0` | 恢复默认设置 / 返回或退出 |
 
-切换页面会清屏，结果页按任意键返回。菜单将设置自动保存到项目下的 `.maa-updater/settings.json`。重置设置不会清除 CDK 和备份。回滚项目配置也不会改变更新器设置。
+切换页面会清屏，结果页按任意键返回。菜单将设置自动保存到项目下的 `.mpcua/settings.json`。重置设置不会清除 CDK 和备份。回滚项目配置也不会改变更新器设置。
 
 一次性子命令独立使用参数和环境变量，不读取菜单设置或凭据管理器。只想查看本地信息时可运行 `info`。
 
@@ -27,30 +28,32 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 .\MaaUpdater.exe update --channel beta --source github --threads 4 --yes
 .\MaaUpdater.exe versions --page 1
 .\MaaUpdater.exe update --tag v4.16.0 --asset "M9A-win-x86_64-v4.16.0-PiCLI.zip" --yes
+.\MaaUpdater.exe update --repair --yes
 .\MaaUpdater.exe rollback --yes
 .\MaaUpdater.exe rollback --restore-config --yes
 .\MaaUpdater.exe cdk check --yes
 ```
 
-未指定 `-p` / `--project` 时使用更新器所在目录。用 `--help` 或 `update --help` 查看参数。通过管道、重定向或 `--json` 调用安装、回滚和额度查询必须提供 `-y` / `--yes`。降级后新版配置可能无法使用。自动化脚本应在指定旧标签前确认兼容性。
+未指定 `-p` / `--project` 时使用更新器所在目录。用 `--help` 或 `update --help` 查看参数。通过管道、重定向或 `--json` 调用安装、回滚和额度查询必须提供 `-y` / `--yes`。降级后新版配置可能无法使用。自动化脚本应在指定旧标签前确认兼容性。`--asset` 仅可指定当前客户端的 GitHub 包体，`--yes` 不代表同意切换客户端。
 
 ## 识别与选包
 
-- 按 [ProjectInterface V2](https://maafw.com/docs/3.3-ProjectInterfaceV2/) 读取 JSON 或 JSONC。入口缺失、同时有多个客户端时仍可查看信息，禁止安装。识别时不会运行项目程序。
-- 标准项目使用 PI 的 `github` 仓库。项目 ID 为 `m9a`、仓库为 `MAA1999/M9A` 或 `MAA1999/m9a-cli` 且入口为 `M9A.exe` 时，使用 [M9A PiCLI 发行仓库](https://github.com/MAA1999/m9a-cli/releases)。[主项目的镜像发布流程](https://github.com/MAA1999/M9A/blob/main/.github/workflows/mirrorchyan.yml) 尚未确认独立 PiCLI 资源，禁用该项目的镜像。
-- 默认 `stable`。选 `beta` 可使用正式版、Beta 和 RC，`alpha` 接受全部可识别预发布。普通检查不会自动降级。`--tag`、`--asset` 只使用 GitHub，和显式 `--source mirrorchyan` 互斥。多个候选包须手动选择或通过完整文件名指定。
-- 只安装 Windows x64 整包 ZIP。包根目录应包含项目声明和对应客户端。GitHub 优先采用资产的 `digest`，缺失时查找发布说明同一行精确对应文件名的 SHA-256。缺少有效摘要可查看，禁止安装。安装前核对摘要、路径、项目 ID、目标版本、客户端与 PE 架构。
+- 自动识别 MXU、MFAAvalonia、MFW-CFA、MWU 和 PiCLI 客户端，检查入口及配套运行库的 Windows PE 架构，不运行项目程序。唯一 UI 与 PiCLI 共存时优先识别 UI，并将 CLI 专属文件纳入保护。入口未知、多个 UI 冲突、架构不符或运行库证据矛盾时停止安装。
+- 标准项目使用 PI 的 `github` 仓库。官方 M9A（项目 ID 为 `m9a`，声明仓库为 `MAA1999/M9A` 或 `MAA1999/m9a-cli`）按本地客户端选择对应仓库，UI 使用 [M9A 发行仓库](https://github.com/MAA1999/M9A/releases)，纯 PiCLI 使用 [M9A PiCLI 发行仓库](https://github.com/MAA1999/m9a-cli/releases)。手动浏览可查看同一标签下两个仓库的发行包。
+- 默认 `stable`。选 `beta` 可使用正式版、Beta 和 RC，`alpha` 接受全部可识别预发布。普通检查不会自动降级。`--tag`、`--asset` 只使用 GitHub，和显式 `--source mirrorchyan` 互斥。
+- 仅安装 Windows x64 全量 ZIP。自动选包会核对包内项目 ID、版本、客户端、入口、运行库及 PE 架构。唯一无客户端标记的候选包也须通过包内身份核验。多个同等候选不会按文件名顺序或大小猜选。GitHub 优先采用资产的 `digest`，缺失时查找发布说明同一行精确对应文件名的 SHA-256。没有有效摘要的包禁止安装。
+- TUI 可按 `9` 浏览所选版本的 GitHub 包体，包括其他客户端包体。手选只在当前运行中有效，并绑定版本、仓库和文件名。安装前会重新确认附件信息并核验包内身份。切换客户端仅允许手动选择 GitHub 全量包，下载与预检完成后还需明确确认。拒绝确认或包体身份不符时不会安装。成功安装或回滚后恢复自动匹配。
 - GitHub 默认使用 4 个下载线程，可设置 `-t 1` 至 `-t 32`。服务器不支持分段时使用完整响应。发布页连接失败时通过 [GitHub 资产接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 请求同一资产，继续核对原 SHA-256。GitHub 查询及下载默认跟随系统环境。`--proxy http://127.0.0.1:7890` 或 `--proxy socks5://127.0.0.1:10809` 可手动指定无凭据的代理地址。`--no-proxy` 禁用 GitHub 代理。代理设置不影响 MirrorChyan。
 
 ## MirrorChyan 与 GitHub
 
-标准项目需在 PI 中明确声明 `mirrorchyan_multiplatform`，并使用标明客户端的专用 RID，例如 `Example-PiCLI` 或 `Example_MaaPiCli`。以连字符、下划线或点分隔的 PiCLI 或 MaaPiCli 标识不区分大小写。未确认用途的通用 RID 在自动模式下走 GitHub。
+标准项目按 `interface.json` 提供的 `mirrorchyan_rid` 和 `mirrorchyan_multiplatform` 查询，不根据客户端名拼接 RID。官方 M9A 的纯 PiCLI 版本使用 GitHub 专用仓库。
 
 主菜单的「MirrorChyan 状态」显示项目是否满足本地接入条件。「可用」只说明入口、RID 和平台声明匹配。网络查询结果见「最新版本」，凭据验证结果见「CDK 状态」。
 
 - 菜单启动时，有 CDK 就携带本地版本和 CDK 查询一次，无 CDK 则匿名查询。授权请求失败后，先匿名重查镜像，再按需回退 GitHub。未启用镜像的项目直接查询 GitHub。命令行 `check` 始终匿名。
-- **启动查询可能消耗下载额度。** 有新版时，菜单可在本次运行中复用同一响应的有效整包地址。收到增量包时，主线只展示版本信息，执行更新时另行请求同版本整包，可能再次扣次。镜像下载仅使用一个连接。详见 [MirrorChyan 接入文档](https://github.com/MirrorChyan/docs/blob/main/Integration.md)。
-- 自动模式没有可用 CDK 或授权失败时，按已选标签匹配 GitHub 整包。显式指定来源时直接报告错误。整包校验失败立即停止。
+- 镜像只安装经身份核验的 Windows x64 全量包。首次使用镜像包时，更新器通过同版本唯一匹配的 GitHub 资产摘要核对包体身份。无法核实时，自动模式回退同版本 GitHub。显式指定 MirrorChyan 时停止。下载地址和摘要须来自同一来源，完整性校验失败立即停止。
+- 自动模式没有可用 CDK 或授权失败时，按已选标签匹配 GitHub 全量包。显式指定来源时直接报告错误。镜像下载仅使用一个连接。详见 [MirrorChyan 接入文档](https://github.com/MirrorChyan/docs/blob/main/Integration.md)。
 
 ### CDK 的验证和保存
 
@@ -59,8 +62,8 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 Windows 菜单会自动保存通过验证的手动输入。每次保存都会生成新的 AES-256-GCM 密钥和随机数。恢复 CDK 需要同时取得以下两份数据。
 
 | 位置 | 保存内容 |
-|---|---|
-| 项目目录 `.maa-updater/cdk.dat` | CDK 密文、随机数、认证标签和记录索引，按 Windows 用户、安装目录、项目 ID 和 RID 区分 |
+| --- | --- |
+| 项目目录 `.mpcua/cdk.dat` | CDK 密文、随机数、认证标签和记录索引，按 Windows 用户、安装目录、项目 ID 和 RID 区分 |
 | [Windows 凭据管理器](https://learn.microsoft.com/windows/win32/api/wincred/nf-wincred-credwritew) | 格式标识和由当前用户 [DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护的 AES 密钥 |
 
 首次读取旧版主线凭据时，更新器会自动迁移，沿用 `MaaUpdater/MirrorChyan/v1/` 开头的凭据名称。更新器先写入并回读验证新密文，再替换系统凭据，确认读回新密钥后才清理旧密文。迁移未完成时，下次启动会重新检查。旧版更新器无法读取迁移后的记录。
@@ -83,13 +86,17 @@ Windows 菜单会自动保存通过验证的手动输入。每次保存都会生
 
 ## 安装与恢复
 
-首次保存设置、保存或迁移 CDK、安装更新时，会在项目下创建 `.maa-updater/`。预留下载、解压和备份空间。首次保留发行包之外的文件，此后通过 `manifest.json` 只移除清单内未被修改的过期文件。整包中的 `config/` 不覆盖本地配置。包内有 `MaaUpdater.exe` 时更新项目内的副本，未随包提供时保留现有副本。用 `--project` 操作其他项目不会更新外部副本。
+新安装使用项目下的 `.mpcua/` 保存设置、清单、事务和一版回滚备份。只读命令仍可读取旧目录 `.maa-updater/`。首次无未完成事务的写入会在独占锁下迁移整个目录，保留文件内容和 CDK 密文字节。旧目录存在未完成事务时，安装或回滚先在旧目录恢复。两个状态目录同时存在或目录归属无法确认时停止，避免覆盖记录。
 
-更新前保存将被修改的文件和配置。安装失败回放快照，异常中断后下次启动优先处理 `transaction.json`。请保留 `staging/` 和 `backup/`，退出占用程序后重试。离线回滚默认保留当前配置，`--restore-config` 会恢复备份时整份配置并移除之后新增的配置文件。每次成功操作只保留操作前的一版，不能替代长期备份。
+全量包会先独立校验，再比较完整发行清单与本地文件。内容未变的文件不进入快照，过期文件仅在仍与旧清单摘要相符时移除。`config/`、日志和调试文件默认保留。用户自行添加、替换或无法确认归属的 CLI 及其专用文件会受到保护。新包覆盖受保护路径时停止安装。首次无法确认旧版文件归属时，切换客户端前会下载并核验当前版本的原版整包，只接管与原包一致的文件。切换目标是另一客户端时必须在 TUI 手动选择并确认，配置兼容性由用户确认。
+
+更新和回滚使用同一事务记录。写入前保存将变化的文件及配置，安装失败会恢复原文件。进程中断后，后续安装或回滚会先恢复未完成事务。离线回滚默认保留当前配置，`--restore-config` 会恢复备份时整份配置并移除之后新增的配置文件。每次成功操作只保留操作前的一版，不能替代长期备份。
+
+本地清单可确认原客户端身份且入口或受管运行库缺失、损坏时，可用 TUI 的 `F` 或 `update --repair --yes` 下载同版本 GitHub 全量包修复。修复不会切换客户端，也不会替换上一版健康回滚备份。
 
 ## 自动化
 
-`--json` 模式的标准输出只有一个 JSON 对象。失败时读取 `error.category`、`error.code`、`error.message`、`error.http_status`、`error.business_code` 和 `error.retry_after`（秒）。可选值缺失时为 `null`。脚本请单独处理 `check` 的退出码 `10`。
+`--json` 模式的标准输出只有一个 JSON 对象。`info` 和 `check` 提供 `client`、`architecture`、`selection`、`reason`、`protected_paths` 和 `pending`。失败时读取 `error.category`、`error.code`、`error.message`、`error.http_status`、`error.business_code` 和 `error.retry_after`（秒）。可选值缺失时为 `null`。脚本请单独处理 `check` 的退出码 `10`。
 
 | 退出码 | 含义 |
 | --- | --- |
