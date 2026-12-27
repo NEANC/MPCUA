@@ -381,7 +381,7 @@ fn cdk_details(p: &Project, session: &Session, next: &str) -> String {
         CdkStorage::Temporary => "仅本次使用（环境变量）",
         CdkStorage::Entered => "本次输入未保存（原记录不变）",
         #[cfg(windows)]
-        CdkStorage::Saved => "Windows 凭据管理器（已加密）",
+        CdkStorage::Saved => "本地密文，密钥存于 Windows 凭据管理器",
     };
     format!(
         "  MirrorChyan 状态    {}{next}  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}",
@@ -399,7 +399,9 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
         println!("{}\n", cdk_details(p, session, "\n"));
         println!("  回车后按 MirrorChyan 最新版本查询 CDK 状态。");
         #[cfg(windows)]
-        println!("  验证通过后加密保存到 Windows 凭据管理器，失败保留原凭据。");
+        println!(
+            "  验证通过后，密文保存到 .maa-updater\\cdk.dat。\n  密钥经 DPAPI 保护后存入 Windows 凭据管理器。失败时保留原凭据。"
+        );
         println!("\n  支持粘贴，括号内为输入字符数。");
         println!("  按 ← / → 移动光标，按退格或 Delete 删除。");
         let key = match read_key() {
@@ -463,7 +465,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
     Ok(false)
 }
 
-/// 先清空当前会话，磁盘删除失败时明确提示，避免误认为已彻底清除。
+/// 先清空当前会话，任一处删除失败都提示重试。
 fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
     session.key = Default::default();
     session.cdk = CdkStatus::Unchecked;
@@ -473,7 +475,7 @@ fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
     install::credentials::clear(p).map_err(|e| {
         Error::new(
             11,
-            format!("本次 CDK 已清空，但本机凭据未删除，下次可能重新加载。{e}"),
+            format!("当前会话已清空，本机 CDK 清除未完成。{e}\n  解决问题后按 X 重试。"),
         )
     })?;
     result_page("清除 CDK", || {
@@ -912,7 +914,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             }
             Ok(None) => (),
             Err(e) => result_page("读取 CDK 失败", || {
-                eprintln!("无法读取已保存的 CDK，原凭据已保留。按 5 重新输入或使用 GitHub。{e}")
+                eprintln!("{e}\n  本次未加载 CDK。按 5 重新配置，按 X 清除，或继续匿名检查。")
             }),
         }
     }
