@@ -1313,12 +1313,12 @@ fn update(
 
 /// 菜单修复始终请求当前已核实版本的 GitHub 整包。
 fn repair(p: &Project, session: &mut Session) -> Result<()> {
-    let trusted = install::repair_project(p)?;
+    let target = install::repair_project(p)?;
     let mut settings = session.settings.clone();
     settings.source = Source::Github;
     let provider = Provider::new(&settings)?;
-    let release = provider.by_tag(&trusted, &trusted.current_version)?;
-    session.repair(&trusted, release, Mode::default())
+    let release = provider.by_tag(&target, &target.current_version)?;
+    session.repair(&target, release, Mode::default())
 }
 
 /// 菜单启动时检查一次，项目或查询条件改变后重新检查。

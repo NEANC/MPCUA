@@ -116,7 +116,14 @@ pub fn repair_project(p: &Project) -> Result<Project> {
     let m = load(&p.root)?;
     let invalid = || Error::new(8, "无法核实原发行版，请保留当前目录和备份");
     let id = m.identity.ok_or_else(invalid)?;
+    let (repo, adapted) =
+        crate::project::release_repository(&p.project, &p.declared_repo, Some(&id.client));
     if pending(&p.root)?
+        || id.repo != repo
+        || !matches!(
+            id.client.as_str(),
+            "MXU" | "MFAA" | "MFW-CFA" | "MWU" | "PiCLI"
+        )
         || id.project != p.project
         || id.version != p.current_version
         || id.architecture != "x64"
@@ -134,7 +141,8 @@ pub fn repair_project(p: &Project) -> Result<Project> {
     expected.client = Some(id.client);
     expected.architecture = Some(id.architecture);
     expected.reason = None;
-    expected.repo = id.repo;
+    expected.repo = repo;
+    expected.adapted = adapted;
     Ok(expected)
 }
 

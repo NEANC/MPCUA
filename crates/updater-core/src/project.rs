@@ -60,6 +60,26 @@ fn repository(value: &str) -> String {
     s.to_owned()
 }
 
+/// 正常识别和同版本修复共用声明仓库，只有官方 M9A 按客户端分仓。
+pub(crate) fn release_repository(
+    project: &str,
+    declared: &str,
+    client: Option<&str>,
+) -> (String, bool) {
+    let adapted = client.is_some()
+        && project.eq_ignore_ascii_case("m9a")
+        && matches!(
+            declared.to_ascii_lowercase().as_str(),
+            "maa1999/m9a" | "maa1999/m9a-cli"
+        );
+    let repo = match (adapted, client) {
+        (true, Some("PiCLI")) => "MAA1999/m9a-cli",
+        (true, _) => "MAA1999/M9A",
+        _ => declared,
+    };
+    (repo.to_owned(), adapted)
+}
+
 /// 不跟随 Windows 联接点或其他重解析点。
 pub fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -286,11 +306,6 @@ impl Project {
         let declared_repo = repository(&pi.github);
         let exists = |name: &str| regular_file(&dir, name);
         let m9a = pi.name.eq_ignore_ascii_case("m9a");
-        let official_m9a = m9a
-            && matches!(
-                declared_repo.to_ascii_lowercase().as_str(),
-                "maa1999/m9a" | "maa1999/m9a-cli"
-            );
         let running = std::env::current_exe().and_then(fs::canonicalize).ok();
         let mut candidates = Vec::<(String, String)>::new();
         let mut unknown_ui = false;
@@ -434,14 +449,7 @@ impl Project {
         } else {
             None
         };
-        let adapted = official_m9a && entry.is_some();
-        let repo = if adapted && client.as_deref() == Some("PiCLI") {
-            "MAA1999/m9a-cli".to_owned()
-        } else if adapted {
-            "MAA1999/M9A".to_owned()
-        } else {
-            declared_repo.clone()
-        };
+        let (repo, adapted) = release_repository(&pi.name, &declared_repo, client.as_deref());
         let rid = pi.mirrorchyan_rid.filter(|v| {
             !v.is_empty()
                 && v.bytes()

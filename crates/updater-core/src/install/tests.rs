@@ -414,6 +414,52 @@ fn preserve_later_cli_on_rollback() {
     assert_eq!(Project::load(root).unwrap().current_version, "v2");
 }
 
+/// 缺失入口时也不能让清单指定其他仓库或把未知客户端名带入修复界面。
+#[test]
+fn repair_checks_repository_and_client_before_lookup() {
+    let d = fixture();
+    let root = d.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    fs::remove_file(root.join("MaaPiCli.exe")).unwrap();
+    let broken = Project::load(root).unwrap();
+    let mut manifest = identity::load(root).unwrap();
+    let path = root.join(STATE).join("manifest.json");
+    for (repo, client) in [("other/repo", "PiCLI"), ("x/p", "Unknown")] {
+        let id = manifest.identity.as_mut().unwrap();
+        id.repo = repo.into();
+        id.client = client.into();
+        save(&path, &manifest).unwrap();
+        assert!(repair_project(&broken).is_err(), "{repo} {client}");
+    }
+}
+
+/// 官方 M9A 缺失 PiCLI 入口时，仍须根据原客户端选择专用仓库。
+#[test]
+fn repair_recovers_m9a_cli_repository() {
+    let d = fixture();
+    let root = d.path();
+    fs::write(
+        root.join("interface.json"),
+        pi(1).replace("demo", "M9A").replace("x/p", "MAA1999/M9A"),
+    )
+    .unwrap();
+    let project = Project::load(root).unwrap();
+    let store = Store::open(root).unwrap();
+    let manifest = Manifest {
+        identity: Some(Identity::new(&project, Source::Github).unwrap()),
+        files: ["interface.json", "MaaPiCli.exe"]
+            .into_iter()
+            .map(|file| (file.into(), download::hash(&root.join(file)).unwrap()))
+            .collect(),
+    };
+    save(&store.state.join("manifest.json"), &manifest).unwrap();
+    drop(store);
+    fs::remove_file(root.join("MaaPiCli.exe")).unwrap();
+    let repaired = repair_project(&Project::load(root).unwrap()).unwrap();
+    assert!(repaired.adapted);
+    assert_eq!(repaired.repo, "MAA1999/m9a-cli");
+}
+
 /// 同版本修复应恢复入口，同时保留上个已知可用的备份。
 #[test]
 fn repair_retains_healthy_backup() {
