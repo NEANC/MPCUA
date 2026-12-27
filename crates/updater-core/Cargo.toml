@@ -22,5 +22,5 @@ tempfile.workspace = true
 [target.'cfg(windows)'.dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
 getrandom = "0.4"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_SystemServices", "Win32_System_Threading"] }
 zeroize.workspace = true
