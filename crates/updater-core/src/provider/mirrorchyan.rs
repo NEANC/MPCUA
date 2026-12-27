@@ -147,9 +147,14 @@ impl Provider {
                 ));
             }
             r.assets.push(Asset {
+                repo: "MirrorChyan".into(),
                 name: "MirrorChyan.zip".into(),
                 size,
                 sha256: hash,
+                client: None,
+                architecture: Some("x64".into()),
+                incremental_from: None,
+                reason: None,
                 url: url.to_owned(),
                 api_url: None,
             });

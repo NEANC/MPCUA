@@ -94,6 +94,9 @@ pub enum Command {
         /// 从符合要求的候选中选择完整文件名
         #[arg(long)]
         asset: Option<String>,
+        /// 修复已安装的同版本全量发行包
+        #[arg(long)]
+        repair: bool,
         /// GitHub 下载线程，默认 4，镜像固定单连接
         #[arg(short='t',long,value_parser=clap::value_parser!(u8).range(1..=32))]
         threads: Option<u8>,

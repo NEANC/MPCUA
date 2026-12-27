@@ -55,6 +55,7 @@ pub(super) fn fixture() -> tempfile::TempDir {
         .unwrap();
     fs::write(d.path().join("interface.json"), pi(1)).unwrap();
     fs::write(d.path().join("MaaPiCli.exe"), pe(0x8664)).unwrap();
+    fs::write(d.path().join("MaaFramework.dll"), pe(0x8664)).unwrap();
     fs::write(d.path().join("user.txt"), b"private").unwrap();
     fs::create_dir(d.path().join("config")).unwrap();
     fs::write(d.path().join("config/maa_pi_config.json"), b"old").unwrap();
@@ -344,4 +345,272 @@ fn preserves_credentials_after_rename() {
     credentials::clear(&p).unwrap();
     assert_eq!(loaded.unwrap().unwrap().as_str(), "dummy-test-only");
     assert_eq!(migrated.unwrap(), bytes);
+}
+
+/// 只改版本时不应备份未变化的可执行文件，回滚后版本应恢复。
+#[test]
+fn unchanged_files_not_copied() {
+    let d = fixture();
+    let p = Project::load(d.path()).unwrap();
+    let store = Store::open(&p.root).unwrap();
+    let stage = store.stage().join("new");
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("interface.json"), pi(2)).unwrap();
+    fs::copy(p.root.join("MaaPiCli.exe"), stage.join("MaaPiCli.exe")).unwrap();
+    store
+        .install_tree(
+            &p,
+            "v2",
+            vec!["interface.json".into(), "MaaPiCli.exe".into()],
+            &|_| {},
+        )
+        .unwrap();
+    assert!(!store.state.join("backup/files/MaaPiCli.exe").exists());
+    drop(store);
+    rollback::restore(&Project::load(&p.root).unwrap(), false).unwrap();
+    assert_eq!(Project::load(&p.root).unwrap().current_version, "v1");
+}
+
+/// 旧安装在快照后新增 CLI 时，回滚不得删除该入口。
+#[test]
+fn preserve_later_cli_on_rollback() {
+    let d = fixture();
+    let root = d.path();
+    fs::create_dir(root.join("maafw")).unwrap();
+    fs::write(root.join("maafw/MaaFramework.dll"), pe(0x8664)).unwrap();
+    let mut mxu = pe(0x8664);
+    mxu[156..158].copy_from_slice(&2u16.to_le_bytes());
+    mxu.extend_from_slice(b"mxu_lib::commands");
+    fs::write(root.join("MXU.exe"), mxu).unwrap();
+    fs::remove_file(root.join("MaaPiCli.exe")).unwrap();
+    let p = Project::load(root).unwrap();
+    assert_eq!(p.client.as_deref(), Some("MXU"));
+    let store = Store::open(root).unwrap();
+    let dest = store.stage().join("new");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("MaaPiCli.exe"), pe(0x8664)).unwrap();
+    fs::write(dest.join("interface.json"), pi(2)).unwrap();
+    store
+        .install_tree(
+            &p,
+            "v2",
+            vec!["MaaPiCli.exe".into(), "interface.json".into()],
+            &|_| {},
+        )
+        .unwrap();
+    drop(store);
+    let mut user = pe(0x8664);
+    user.extend_from_slice(b"user");
+    fs::write(root.join("MaaPiCli.exe"), &user).unwrap();
+    let current = Project::load(root).unwrap();
+    assert!(
+        protected_paths(&current)
+            .unwrap()
+            .iter()
+            .any(|v| v == "MaaPiCli.exe")
+    );
+    assert!(rollback::restore(&current, false).is_err());
+    assert_eq!(fs::read(root.join("MaaPiCli.exe")).unwrap(), user);
+    assert_eq!(Project::load(root).unwrap().current_version, "v2");
+}
+
+/// 同版本修复应恢复入口，同时保留上个已知可用的备份。
+#[test]
+fn repair_retains_healthy_backup() {
+    let d = fixture();
+    let root = d.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    fs::remove_file(root.join("MaaPiCli.exe")).unwrap();
+    let broken = Project::load(root).unwrap();
+    let fixed = repair_project(&broken).unwrap();
+    assert_eq!(fixed.client.as_deref(), Some("PiCLI"));
+    let store = Store::open(root).unwrap();
+    let dest = store.stage().join("new");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("MaaPiCli.exe"), pe(0x8664)).unwrap();
+    fs::write(dest.join("interface.json"), pi(2)).unwrap();
+    let new = store
+        .tree_manifest(
+            &fixed,
+            Source::Github,
+            vec!["MaaPiCli.exe".into(), "interface.json".into()],
+        )
+        .unwrap();
+    store
+        .full(&broken, store.manifest().unwrap(), new, true, &|_| {})
+        .unwrap();
+    drop(store);
+    assert_eq!(rollback::info(root).unwrap().unwrap().version, "v1");
+    rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+    assert_eq!(Project::load(root).unwrap().current_version, "v1");
+}
+
+/// 纯 CLI 项目的本地替换入口也不能被下一次发行包覆盖。
+#[test]
+fn preserve_replaced_primary_cli() {
+    let d = fixture();
+    let root = d.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    let mut user = pe(0x8664);
+    user.extend_from_slice(b"custom CLI");
+    fs::write(root.join("MaaPiCli.exe"), &user).unwrap();
+    assert!(upgrade(root, 3, &|_| {}).is_err());
+    assert_eq!(fs::read(root.join("MaaPiCli.exe")).unwrap(), user);
+    assert_eq!(Project::load(root).unwrap().current_version, "v2");
+    assert_eq!(rollback::info(root).unwrap().unwrap().version, "v1");
+}
+
+/// 首次核验的旧整包应随快照回滚，且未变文件被改动后回滚必须提前停止。
+#[test]
+fn snapshot_preserves_verified_baseline() {
+    let dir = fixture();
+    let root = dir.path();
+    let p = Project::load(root).unwrap();
+    let store = Store::open(root).unwrap();
+    let mut old = Manifest {
+        identity: Some(Identity::new(&p, Source::Github).unwrap()),
+        ..Default::default()
+    };
+    for name in ["MaaPiCli.exe", "interface.json", "MaaFramework.dll"] {
+        old.files
+            .insert(name.into(), download::hash(&root.join(name)).unwrap());
+    }
+    let mut new = old.clone();
+    let dest = store.stage().join("new");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("interface.json"), pi(2)).unwrap();
+    new.files.insert(
+        "interface.json".into(),
+        download::hash(&dest.join("interface.json")).unwrap(),
+    );
+    new.identity.as_mut().unwrap().version = "v2".into();
+    store.full(&p, old.clone(), new, false, &|_| {}).unwrap();
+    let snapshot: Snapshot = read(&store.state.join("backup/record.json")).unwrap();
+    assert_eq!(snapshot.manifest.files, old.files);
+    drop(store);
+    let current = Project::load(root).unwrap();
+    let mut bytes = pe(0x8664);
+    bytes.extend_from_slice(b"other");
+    fs::write(root.join("MaaFramework.dll"), bytes).unwrap();
+    assert!(rollback::restore(&current, false).is_err());
+    assert_eq!(Project::load(root).unwrap().current_version, "v2");
+    fs::write(root.join("MaaFramework.dll"), pe(0x8664)).unwrap();
+    rollback::restore(&current, false).unwrap();
+    assert_eq!(identity::load(root).unwrap().files, old.files);
+}
+
+/// 模拟已写提交点、尚未轮换备份时断电，恢复只完成轮换。
+#[test]
+fn finalize_after_commit() {
+    let dir = fixture();
+    let root = dir.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    let state = root.join(STATE);
+    fs::create_dir(state.join("staging")).unwrap();
+    fs::rename(state.join("backup"), state.join("staging/before")).unwrap();
+    save(
+        &state.join("transaction.json"),
+        &Transaction {
+            committed: true,
+            repair: false,
+            change_config: false,
+        },
+    )
+    .unwrap();
+    assert!(pending(root).unwrap());
+    assert!(recover(root).unwrap());
+    assert_eq!(Project::load(root).unwrap().current_version, "v2");
+    assert_eq!(rollback::info(root).unwrap().unwrap().version, "v1");
+    assert!(!recover(root).unwrap());
+}
+
+/// 旧清单、旧快照与未完成的恢复应先在原目录处理，再整体迁移并离线回滚。
+#[test]
+fn migrate_and_restore_legacy_backup() {
+    let d = fixture();
+    let root = d.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    let state = root.join(STATE);
+    let path = state.join("backup/record.json");
+    let mut record: serde_json::Value = read(&path).unwrap();
+    record["manifest"] = record["manifest"]["files"].take();
+    record.as_object_mut().unwrap().remove("applies_to");
+    save(&path, &record).unwrap();
+    save(
+        &state.join("manifest.json"),
+        &identity::load(root).unwrap().files,
+    )
+    .unwrap();
+    fs::rename(&state, root.join(LEGACY)).unwrap();
+    assert_eq!(rollback::info(root).unwrap().unwrap().version, "v1");
+    assert!(!state.exists());
+    rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+    assert_eq!(Project::load(root).unwrap().current_version, "v1");
+    assert!(state.exists());
+}
+
+/// 本地清单不能将未知来源的文件纳入同版修复。
+#[test]
+fn restrict_repair_to_verified_content() {
+    let dir = fixture();
+    let root = dir.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    let p = Project::load(root).unwrap();
+    let store = Store::open(root).unwrap();
+    let dest = store.stage().join("new");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("user.txt"), b"foreign").unwrap();
+    let new = store
+        .tree_manifest(&p, Source::Github, vec!["user.txt".into()])
+        .unwrap();
+    assert!(
+        store
+            .full(&p, store.manifest().unwrap(), new, true, &|_| {})
+            .is_err()
+    );
+    assert_eq!(fs::read(root.join("user.txt")).unwrap(), b"private");
+}
+
+/// 校验完成后若客户端入口被其他程序改写，本轮写入必须停止。
+#[test]
+fn check_again_before_write() {
+    let dir = fixture();
+    let root = dir.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    let mut changed = pe(0x8664);
+    changed.extend(b"changed by another process");
+    let result = upgrade(root, 3, &|event| {
+        if matches!(event, Event::Step(4)) {
+            fs::write(root.join("MaaPiCli.exe"), &changed).unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(root.join("MaaPiCli.exe")).unwrap(), changed);
+    assert_eq!(Project::load(root).unwrap().current_version, "v2");
+}
+
+/// M9A 的 UI 与 CLI 使用大小写不同的入口名，回滚不能将该入口误判为未变文件。
+#[test]
+#[cfg(windows)]
+fn rollback_across_entry_case() {
+    let dir = fixture();
+    let root = dir.path();
+    upgrade(root, 2, &|_| {}).unwrap();
+    let p = Project::load(root).unwrap();
+    let store = Store::open(root).unwrap();
+    let dest = store.stage().join("new");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("interface.json"), pi(3)).unwrap();
+    fs::write(dest.join("maapicli.exe"), pe(0x8664)).unwrap();
+    store
+        .install_tree(
+            &p,
+            "v3",
+            vec!["interface.json".into(), "maapicli.exe".into()],
+            &|_| {},
+        )
+        .unwrap();
+    drop(store);
+    rollback::restore(&Project::load(root).unwrap(), false).unwrap();
+    assert_eq!(Project::load(root).unwrap().current_version, "v2");
 }

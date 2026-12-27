@@ -1,5 +1,17 @@
 use serde_json::Value;
 
+/// 合成带 console 子系统和 MaaPiCli 标识的 x64 PE 头。
+fn pe_x64() -> Vec<u8> {
+    let mut bytes = vec![0; 176];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+    bytes[64..68].copy_from_slice(b"PE\0\0");
+    bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+    bytes[156..158].copy_from_slice(&3u16.to_le_bytes());
+    bytes[160..168].copy_from_slice(b"MaaPiCli");
+    bytes
+}
+
 /// 机器模式在发出请求或写入前检查授权，拒绝不适用的参数。
 #[test]
 fn unattended() {
@@ -9,9 +21,12 @@ fn unattended() {
         r#"{"interface_version":2,"version":"1.0","name":"Demo"}"#,
     )
     .unwrap();
-    fs::write(dir.path().join("MaaPiCli.exe"), b"local").unwrap();
+    fs::write(dir.path().join("MaaPiCli.exe"), pe_x64()).unwrap();
+    fs::write(dir.path().join("MaaFramework.dll"), pe_x64()).unwrap();
     for (args, code) in [
         (vec!["update"], 2),
+        (vec!["update", "--repair"], 2),
+        (vec!["update", "--repair", "--yes"], 8),
         (vec!["rollback"], 2),
         (vec!["rollback", "--restore-config", "--yes"], 9),
         (
@@ -52,7 +67,7 @@ fn unattended() {
         assert!(!v.to_string().contains("private"));
         assert!(output.stderr.is_empty());
     }
-    assert!(!dir.path().join(".maa-updater").exists());
+    assert!(!dir.path().join(".mpcua").exists());
 }
 
 /// 从其他工作目录运行同目录部署的程序，修改常用设置后回到主菜单。
@@ -65,7 +80,8 @@ fn bundled_menu() {
         r#"{"interface_version":2,"version":"dev","name":"Sample","mirrorchyan_rid":"Demo-PiCLI","mirrorchyan_multiplatform":true}"#,
     )
     .unwrap();
-    fs::write(dir.path().join("MaaPiCli.exe"), b"local").unwrap();
+    fs::write(dir.path().join("MaaPiCli.exe"), pe_x64()).unwrap();
+    fs::write(dir.path().join("MaaFramework.dll"), pe_x64()).unwrap();
     let exe = dir.path().join("MaaUpdater.exe");
     fs::copy(env!("CARGO_BIN_EXE_MaaUpdater"), &exe).unwrap();
     let mut child = Command::new(&exe)
@@ -98,6 +114,7 @@ fn bundled_menu() {
         "[6] 更新频道      正式版",
         "[7] 下载线程      4",
         "[8] 项目信息",
+        "[9] 选择包体",
         "MaaPiCli.exe",
         "GitHub 代理   手动指定",
         "GitHub 代理   直连",
@@ -107,7 +124,8 @@ fn bundled_menu() {
         assert!(text.contains(word), "缺少 {word}")
     }
     assert!(!text.contains("127.0.0.1:31088") && !text.contains("MaaAshArms"));
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    assert!(dir.path().join(".mpcua/settings.json").is_file());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), expected);
 }
@@ -156,7 +174,9 @@ fn info_is_local() {
         "interface_version":2,"name":"m9a","version":"v1.2","github":"https://github.com/MAA1999/M9A",
         "mirrorchyan_rid":"M9A","mirrorchyan_multiplatform":true,
     }"#).unwrap();
-    fs::write(dir.path().join("M9A.exe"), b"local").unwrap();
+    fs::write(dir.path().join("M9A.exe"), pe_x64()).unwrap();
+    fs::create_dir_all(dir.path().join("maafw")).unwrap();
+    fs::write(dir.path().join("maafw/MaaFramework.dll"), pe_x64()).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
         .arg("--project")
         .arg(dir.path())
@@ -167,7 +187,39 @@ fn info_is_local() {
     assert_eq!(info["repo"], "MAA1999/m9a-cli");
     assert_eq!(info["entry"], "M9A.exe");
     assert_eq!(info["mirror_enabled"], false);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert_eq!(info["client"], "PiCLI");
+    assert!(info.get("architecture").is_some());
+    assert!(info.get("reason").is_some());
+    assert!(info.get("cli_paths").is_some());
+    assert!(info.get("selection").is_some());
+    assert!(info.get("protected_paths").is_some());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+/// JSON 信息只报告未完成事务，不能尝试恢复或删除事务记录。
+#[test]
+fn info_does_not_recover_pending_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("interface.json"),
+        r#"{"interface_version":2,"name":"demo","version":"v1","github":"org/demo"}"#,
+    )
+    .unwrap();
+    let state = dir.path().join(".mpcua");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("v3.lock"), "").unwrap();
+    fs::write(state.join("transaction.json"), "pending").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_MaaUpdater"))
+        .args(["--project", dir.path().to_str().unwrap(), "info", "--json"])
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    let info: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(info["pending"], true);
+    assert_eq!(
+        fs::read_to_string(state.join("transaction.json")).unwrap(),
+        "pending"
+    );
 }
 
 /// 再次操作时回到菜单，重定向输入结束也能退出。
@@ -205,7 +257,8 @@ fn resident_menu() {
 fn menu_fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("interface.json"),r#"{"interface_version":2,"name":"demo","version":"dev","github":"org/demo","mirrorchyan_rid":"Demo-PiCLI","mirrorchyan_multiplatform":true}"#).unwrap();
-    fs::write(dir.path().join("MaaPiCli.exe"), b"local").unwrap();
+    fs::write(dir.path().join("MaaPiCli.exe"), pe_x64()).unwrap();
+    fs::write(dir.path().join("MaaFramework.dll"), pe_x64()).unwrap();
     dir
 }
 
@@ -287,16 +340,16 @@ fn return_to_menu() {
         );
     }
     assert!(!out.contains('\x1b'));
-    assert!(!dir.path().join(".maa-updater").exists());
+    assert!(!dir.path().join(".mpcua").exists());
 }
 
 /// 只浏览回滚选项不执行还原，重置后展示实际默认值。
 #[test]
 fn rollback_and_reset_pages() {
     let dir = menu_fixture();
-    let backup = dir.path().join(".maa-updater/backup");
+    let backup = dir.path().join(".mpcua/backup");
     fs::create_dir_all(&backup).unwrap();
-    fs::write(dir.path().join(".maa-updater/v3.lock"), "").unwrap();
+    fs::write(dir.path().join(".mpcua/v3.lock"), "").unwrap();
     let record = backup.join("record.json");
     let original = r#"{"project":"demo","version":"v1","created":1,"manifest":{},"files":{}}"#;
     fs::write(&record, original).unwrap();
@@ -328,22 +381,22 @@ fn menu_failure_result_page_preserves_redirected_input() {
 #[test]
 fn persistent_settings() {
     let dir = menu_fixture();
-    let settings = dir.path().join(".maa-updater/settings.json");
+    let settings = dir.path().join(".mpcua/settings.json");
     let run = |keys: &[u8]| {
         let (text, error) = run_menu(&dir, keys, "private");
         text + &error
     };
     run(b"4\n0\n6\n0\n7\n0\n8\n0\n7\n33\n0\n");
-    assert!(!dir.path().join(".maa-updater").exists());
+    assert!(!dir.path().join(".mpcua").exists());
     run(b"4\nhttp://127.0.0.1:10809\n6\n1\n7\n12\n0\n");
     let stored: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     assert_eq!(
         stored,
         serde_json::json!({"proxy":"http://127.0.0.1:10809","source":"auto","channel":"stable","threads":12})
     );
-    assert!(!dir.path().join(".maa-updater/backup").exists());
-    assert!(!dir.path().join(".maa-updater/credentials.dat").exists());
-    assert!(!dir.path().join(".maa-updater/cdk.dat").exists());
+    assert!(!dir.path().join(".mpcua/backup").exists());
+    assert!(!dir.path().join(".mpcua/credentials.dat").exists());
+    assert!(!dir.path().join(".mpcua/cdk.dat").exists());
     let text = run(b"R\n0\n");
     for word in ["手动指定", "更新频道      正式版", "下载线程      12"] {
         assert!(text.contains(word), "缺少 {word}");
@@ -376,7 +429,7 @@ fn cdk_menu() {
     let dir = menu_fixture();
     let (text, error) = run_menu(&dir, b"x\nc\n0\n", "private");
     assert!(error.is_empty());
-    assert!(!dir.path().join(".maa-updater").exists());
+    assert!(!dir.path().join(".mpcua").exists());
     assert!(text.contains("CDK 状态    已设置（未验证）"));
     assert!(text.contains("CDK 状态    未设置"));
     let (before, after) = text.split_once("已清除 CDK").unwrap();
@@ -416,7 +469,7 @@ fn cdk_input_page_preserves_current_session() {
         assert!(home.contains(&format!("[5] {title}")));
         assert!(error.contains("请在交互终端输入 CDK"));
         assert_eq!(text.matches("正在检查更新").count(), 1);
-        assert!(!dir.path().join(".maa-updater").exists());
+        assert!(!dir.path().join(".mpcua").exists());
     }
 }
 
@@ -454,7 +507,9 @@ fn standalone_error() {
 fn github_only_menu() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("interface.json"),r#"{"interface_version":2,"name":"M9A","version":"dev","github":"MAA1999/M9A","mirrorchyan_rid":"M9A","mirrorchyan_multiplatform":true}"#).unwrap();
-    fs::write(dir.path().join("M9A.exe"), b"local").unwrap();
+    fs::write(dir.path().join("M9A.exe"), pe_x64()).unwrap();
+    fs::create_dir_all(dir.path().join("maafw")).unwrap();
+    fs::write(dir.path().join("maafw/MaaFramework.dll"), pe_x64()).unwrap();
     let (text, _) = run_menu(&dir, b"8\n0\n5\n0\n", "private");
     assert!(text.contains("MAA1999/m9a-cli") && text.contains("M9A.exe"));
     assert!(text.contains("禁用 M9A 镜像"));
@@ -467,7 +522,7 @@ fn github_only_menu() {
     ] {
         assert!(!text.contains(label), "{label}");
     }
-    assert!(!dir.path().join(".maa-updater").exists());
+    assert!(!dir.path().join(".mpcua").exists());
 }
 
 /// 跨进程读取临时项目的凭据，环境变量只覆盖会话，重置设置保留凭据。
@@ -478,7 +533,7 @@ fn remembered_cdk() {
     let dir = menu_fixture();
     let p = Project::load(dir.path()).unwrap();
     credentials::save(&p, "private-saved").unwrap();
-    let file = dir.path().join(".maa-updater/cdk.dat");
+    let file = dir.path().join(".mpcua/cdk.dat");
     let original = fs::read(&file).unwrap();
     let (saved, _) = run_menu(&dir, b"r\n0\n", "");
     let (temporary, _) = run_menu(&dir, b"0\n", "private-env");
@@ -497,7 +552,7 @@ fn remembered_cdk() {
     assert_eq!(retained, original);
     assert_eq!(loaded.unwrap().unwrap().as_str(), "private-saved");
     assert!(cleared.contains("已清除 CDK") && deleted && after.unwrap().is_none());
-    assert!(!dir.path().join(".maa-updater/credentials.dat").exists());
+    assert!(!dir.path().join(".mpcua/credentials.dat").exists());
 }
 
 /// 清除受阻时提示重试，残留密文缺少密钥也能重新清除。
@@ -509,7 +564,7 @@ fn cdk_partial_clear() {
     let dir = menu_fixture();
     let p = Project::load(dir.path()).unwrap();
     credentials::save(&p, "private-saved").unwrap();
-    let file = dir.path().join(".maa-updater/cdk.dat");
+    let file = dir.path().join(".mpcua/cdk.dat");
     let held = fs::File::options()
         .read(true)
         .share_mode(1)

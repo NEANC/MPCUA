@@ -4,7 +4,7 @@ use serde_json::json;
 use std::io::{self, IsTerminal};
 use updater_core::{
     Error, Project, Result, install,
-    provider::{Provider, Release, Settings, Source},
+    provider::{Asset, Provider, Release, Settings, Source},
     rollback, version,
 };
 use zeroize::Zeroizing;
@@ -17,6 +17,13 @@ pub struct Session {
     pub cdk: CdkStatus,
     pub authorization_failed: bool,
     pub startup_link_failed: bool,
+    pub selection: Option<ManualSelection>,
+}
+
+#[derive(Clone)]
+pub struct ManualSelection {
+    pub tag: String,
+    pub asset: Asset,
 }
 
 #[derive(Default)]
@@ -106,7 +113,9 @@ pub fn checked(
                 "status":if available{"update_available"}else{"up_to_date"},
                 "project":p.project,"current_version":p.current_version,"target_version":r.tag,
                 "channel":s.channel,"source":r.source,"asset":r.select(None).ok().map(|a|&a.name),
-                "candidates":r.assets,"warnings":warnings,"error":null
+                "candidates":r.assets,"client":p.client,"architecture":p.architecture,
+                "selection":null,"reason":p.reason,"protected_paths":install::protected_paths(p)?,
+                "pending":install::pending(&p.root)?,"warnings":warnings,"error":null
             })
         );
     } else {
@@ -279,11 +288,14 @@ impl Session {
         }
         let actual = Project::load(&p.root)?;
         if mode.machine {
+            let selection = name.map(|_| json!({"repo":chosen.repo,"name":chosen.name}));
             println!(
                 "{}",
                 json!({"status":"updated","project":p.project,"current_version":actual.current_version,
                 "target_version":r.tag,"backup_version":p.current_version,"downgrade":downgrade,
                 "channel":self.settings.channel,"source":r.source,"asset":chosen.name,"expires":r.expires,
+                "client":actual.client,"architecture":actual.architecture,"selection":selection,
+                "reason":actual.reason,"protected_paths":install::protected_paths(&actual)?,
                 "expiry":r.expires.map(|t|cdk_expiry(Some(t)).1),"warnings":warnings,"error":null})
             );
         } else {
@@ -296,6 +308,165 @@ impl Session {
             } else {
                 menu::result_page("更新完成", || println!("{versions}"));
             }
+        }
+        Ok(())
+    }
+
+    /// 安装本次运行明确选中的 GitHub 包，并在包内身份核验后确认。
+    pub fn install_manual(
+        &mut self,
+        p: &Project,
+        selection: ManualSelection,
+        mode: Mode,
+    ) -> Result<()> {
+        mode.authorize()?;
+        p.require_entry()?;
+        let refreshed = Provider::new(&self.settings)?
+            .manual_assets(p, &selection.tag)?
+            .into_iter()
+            .filter(|asset| {
+                asset.repo == selection.asset.repo && asset.name == selection.asset.name
+            })
+            .collect::<Vec<_>>();
+        let [asset] = refreshed.as_slice() else {
+            return Err(Error::new(5, "所选包体已失效或名称不唯一，请重新选择"));
+        };
+        if asset != &selection.asset {
+            return Err(Error::new(5, "所选包体信息已变化，请重新选择"));
+        }
+        asset.checked_hash()?;
+        if asset.incremental_from.is_some() {
+            return Err(Error::new(7, "目前只支持手动选择全量发行包"));
+        }
+        if !mode.machine {
+            println!(
+                "  安装目录    {}\n  更新来源    GitHub\n  发行仓库    {}\n  发行包      {}\n  更新方式    全量更新 · {}\n  包内身份待核验，下载完成后确认实际客户端。",
+                directory(p),
+                asset.repo,
+                asset.name,
+                download_size(asset.size)
+            );
+        }
+        let mut confirm = |switch: &install::Switch| {
+            let question = if switch.from != switch.to {
+                menu::page("确认切换客户端");
+                println!(
+                    "  来源          GitHub · {}\n  发行包        {}",
+                    asset.repo, asset.name
+                );
+                println!(
+                    "  原客户端版本  {} {}\n  目标客户端    {} {}\n  配置兼容      请确认目标客户端支持当前配置\n  回滚范围      保留可核实的切换前安装文件\n  旧版核验包    {}",
+                    switch.from,
+                    p.current_version,
+                    switch.to,
+                    selection.tag,
+                    if switch.needs_original {
+                        download_size(switch.original_size)
+                    } else {
+                        "已有可信清单，无需下载".into()
+                    }
+                );
+                format!(
+                    "确认从 {} 切换至 {} 并安装 {}",
+                    switch.from, switch.to, selection.tag
+                )
+            } else {
+                println!(
+                    "  客户端      {}\n  目标版本    {}\n  来源        GitHub\n  发行包      {}",
+                    switch.to, selection.tag, asset.name
+                );
+                format!("确认安装 {} 的 {}", selection.tag, asset.name)
+            };
+            mode.confirm(&question)
+        };
+        let progress = progress(asset.size, mode.machine);
+        install::install_with(
+            p,
+            &selection.tag,
+            asset,
+            Source::Github,
+            &self.settings,
+            &progress,
+            install::Intent::Manual(&mut confirm),
+        )?;
+        self.selection = None;
+        let actual = Project::load(&p.root)?;
+        if mode.machine {
+            println!(
+                "{}",
+                json!({"status":"updated","project":p.project,"current_version":actual.current_version,
+                "target_version":selection.tag,"channel":self.settings.channel,"source":Source::Github,
+                "asset":asset.name,"client":actual.client,"architecture":actual.architecture,
+                "selection":{"repo":asset.repo,"name":asset.name},
+                "reason":actual.reason,"protected_paths":install::protected_paths(&actual)?,"error":null})
+            );
+        } else {
+            menu::result_page("更新完成", || {
+                println!(
+                    "  当前客户端  {}\n  当前版本    {}",
+                    actual.client.as_deref().unwrap_or("未知"),
+                    actual.current_version
+                )
+            });
+        }
+        Ok(())
+    }
+
+    /// 修复只使用安装记录确认的原客户端和同版本 GitHub 整包。
+    pub fn repair(&mut self, p: &Project, r: Release, mode: Mode) -> Result<()> {
+        mode.authorize()?;
+        p.require_entry()?;
+        let asset = r.select(None)?;
+        asset.checked_hash()?;
+        if !mode.machine {
+            println!(
+                "  客户端      {}\n  当前版本    {}\n  修复版本    {}\n  发行包      {}\n  来源        GitHub\n  下载大小    {}",
+                p.client.as_deref().unwrap_or("未知"),
+                p.current_version,
+                r.tag,
+                asset.name,
+                download_size(asset.size)
+            );
+        }
+        mode.confirm(&format!(
+            "确认用 {} 全量修复 {}",
+            r.tag,
+            p.client.as_deref().unwrap_or("当前客户端")
+        ))?;
+        let progress = progress(asset.size, mode.machine);
+        install::install_with(
+            p,
+            &r.tag,
+            asset,
+            Source::Github,
+            &self.settings,
+            &progress,
+            install::Intent::Repair,
+        )?;
+        self.selection = None;
+        let actual = Project::load(&p.root)?;
+        if mode.machine {
+            println!(
+                "{}",
+                json!({"status":"repaired","project":p.project,"current_version":actual.current_version,
+                "target_version":r.tag,"source":Source::Github,"asset":asset.name,"client":actual.client,
+                "architecture":actual.architecture,"selection":null,"reason":actual.reason,
+                "protected_paths":install::protected_paths(&actual)?,"error":null})
+            );
+        } else if mode.command {
+            println!(
+                "✓ 已修复 {} {}",
+                actual.client.as_deref().unwrap_or("当前客户端"),
+                actual.current_version
+            );
+        } else {
+            menu::result_page("修复完成", || {
+                println!(
+                    "  客户端      {}\n  当前版本    {}",
+                    actual.client.as_deref().unwrap_or("未知"),
+                    actual.current_version
+                )
+            });
         }
         Ok(())
     }
@@ -312,17 +483,21 @@ pub fn restore(p: &Project, config: bool, mode: Mode) -> Result<()> {
     };
     if mode.command {
         mode.confirm(&format!(
-            "确认在 {} 回滚 {} → {}，并{}",
+            "确认在 {} 回滚 {} {} → {} {}，并{}",
             directory(p),
+            p.client.as_deref().unwrap_or("未知客户端"),
             p.current_version,
+            backup.client.as_deref().unwrap_or("未知客户端"),
             backup.version,
             action
         ))?;
     } else {
         menu::page("确认回滚");
         println!(
-            "  项目目录    {}\n  当前版本    {}\n  备份版本    {}\n  配置处理    {action}\n",
+            "  项目目录    {}\n  当前客户端  {}\n  恢复客户端  {}\n  当前版本    {}\n  备份版本    {}\n  配置处理    {action}\n",
             directory(p),
+            p.client.as_deref().unwrap_or("未知"),
+            backup.client.as_deref().unwrap_or("未知"),
             p.current_version,
             backup.version
         );
@@ -336,7 +511,9 @@ pub fn restore(p: &Project, config: bool, mode: Mode) -> Result<()> {
         println!(
             "{}",
             json!({"status":"rolled_back","project":p.project,"current_version":actual.current_version,
-            "backup_version":p.current_version,"restored_config":config,"error":null})
+            "backup_version":p.current_version,"restored_config":config,"client":actual.client,
+            "architecture":actual.architecture,"selection":null,"reason":actual.reason,
+            "protected_paths":install::protected_paths(&actual)?,"error":null})
         )
     } else if mode.command {
         println!("✓ 已恢复 {}，{}", actual.current_version, action)

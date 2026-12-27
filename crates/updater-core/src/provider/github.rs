@@ -73,7 +73,7 @@ fn failure(response: Response) -> Error {
     e
 }
 
-/// 平台和架构按完整词匹配，避免把其他客户端、增量包或源码列入候选。
+/// 排除源码和补丁，只把发行包归入手动列表。
 fn candidate(name: &str) -> bool {
     if name.contains(['/', '\\', ':']) || name.chars().any(char::is_control) {
         return false;
@@ -84,27 +84,86 @@ fn candidate(name: &str) -> bool {
         .replace("x86-64", "x64");
     let words: Vec<_> = lower.split(|c: char| !c.is_ascii_alphanumeric()).collect();
     let has = |choices: &[&str]| choices.iter().any(|w| words.contains(w));
-    lower.ends_with(".zip")
-        && has(&["win", "windows", "win64"])
-        && has(&["x64", "amd64", "win64"])
-        && !has(&[
-            "arm64",
-            "aarch64",
-            "x86",
-            "linux",
-            "macos",
-            "android",
-            "mfa",
-            "mfaa",
-            "mfaavalonia",
-            "mxu",
-            "gui",
-            "source",
-            "patch",
-            "incremental",
-            "delta",
-            "symbols",
-        ])
+    let excluded = has(&[
+        "source",
+        "patch",
+        "incremental",
+        "delta",
+        "symbols",
+        "resource",
+        "resources",
+        "online",
+        "installer",
+    ]);
+    (lower.ends_with(".zip") || lower.ends_with(".7z"))
+        && !excluded
+        && (has(&["win", "windows", "win64", "linux", "macos", "osx"])
+            || has(&[
+                "mxu",
+                "mfa",
+                "mfaa",
+                "mfaavalonia",
+                "mfwcfa",
+                "mwu",
+                "picli",
+                "maapicli",
+            ]))
+}
+
+/// 从附件名识别客户端和架构，未标记包保留为待核验项。
+fn package_metadata(name: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let lower = name
+        .to_ascii_lowercase()
+        .replace("x86_64", "x64")
+        .replace("x86-64", "x64");
+    let words: Vec<_> = lower.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let has = |choices: &[&str]| choices.iter().any(|w| words.contains(w));
+    let mut clients = Vec::new();
+    for (client, aliases) in [
+        ("MXU", &["mxu"][..]),
+        ("MFAA", &["mfa", "mfaa", "mfaavalonia"][..]),
+        ("MFW-CFA", &["mfwcfa", "mfw"][..]),
+        ("MWU", &["mwu"][..]),
+        ("PiCLI", &["picli", "maapicli"][..]),
+    ] {
+        if has(aliases) {
+            clients.push(client);
+        }
+    }
+    let client = (clients.len() == 1).then(|| clients[0].to_owned());
+    let x64 = has(&["x64", "amd64", "win64"]);
+    let arm64 = has(&["arm64", "aarch64"]);
+    let x86 = has(&["x86", "i386", "i686", "win32"]);
+    let architecture = if x64 {
+        Some("x64")
+    } else if arm64 {
+        Some("arm64")
+    } else if x86 {
+        Some("x86")
+    } else {
+        None
+    };
+    let windows = has(&["win", "windows", "win64"]);
+    let other_platform = has(&["linux", "macos", "osx", "darwin"]);
+    let reason = if windows && other_platform {
+        Some("文件名包含多个平台标记".to_owned())
+    } else if [x64, arm64, x86]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+        > 1
+    {
+        Some("文件名包含多个架构标记".to_owned())
+    } else if lower.ends_with(".7z") {
+        Some("当前仅支持 ZIP 完整包".to_owned())
+    } else if clients.len() > 1 {
+        Some("文件名包含多个客户端标记".to_owned())
+    } else if architecture != Some("x64") || !windows {
+        Some("当前仅支持 Windows x64 整包".to_owned())
+    } else {
+        None
+    };
+    (client, architecture.map(str::to_owned), reason)
 }
 
 /// 只接受同一行内精确匹配的文件名与唯一摘要。
@@ -147,10 +206,16 @@ fn release(value: &Value, repo: &str) -> Result<Release> {
             Some(v) if !v.is_empty() => v.strip_prefix("sha256:").and_then(digest),
             _ => checksum(body, name),
         };
+        let (client, architecture, reason) = package_metadata(name);
         assets.push(Asset {
+            repo: repo.to_owned(),
             name: name.to_owned(),
             size: a["size"].as_u64(),
             sha256: hash,
+            client,
+            architecture,
+            incremental_from: None,
+            reason,
             url: url.to_owned(),
             api_url: a["id"]
                 .as_u64()
@@ -168,6 +233,43 @@ fn release(value: &Value, repo: &str) -> Result<Release> {
 }
 
 impl Provider {
+    /// 自动模式只保留同客户端包，没有匹配时保留无标记包供后续核验。
+    fn auto_assets(p: &Project, release: &mut Release) {
+        release.assets.retain(|asset| asset.reason.is_none());
+        if p.entry.is_none() || p.client.is_none() {
+            release.assets.clear();
+            return;
+        }
+        let matching = release.assets.iter().any(|asset| {
+            p.client
+                .as_deref()
+                .is_some_and(|client| asset.client.as_deref() == Some(client))
+        });
+        if matching {
+            release.assets.retain(|asset| {
+                p.client
+                    .as_deref()
+                    .is_some_and(|client| asset.client.as_deref() == Some(client))
+            });
+        } else {
+            let unmarked = release
+                .assets
+                .iter()
+                .filter(|asset| asset.client.is_none())
+                .count();
+            if unmarked > 0 && release.assets.len() > unmarked {
+                for asset in release
+                    .assets
+                    .iter_mut()
+                    .filter(|asset| asset.client.is_none())
+                {
+                    asset.reason = Some("未标记客户端与其他客户端包并列，无法自动识别".into());
+                }
+            }
+            release.assets.retain(|asset| asset.client.is_none());
+        }
+    }
+
     /// 仅重试网络错误和临时状态，服务端消息不进入日志。
     fn github_get(&self, p: &Project, suffix: &str) -> Result<Value> {
         if p.repo.is_empty() {
@@ -228,14 +330,19 @@ impl Provider {
         page: u32,
         limit: usize,
     ) -> Result<Vec<Release>> {
-        Ok(self.github_page(p, page, limit.clamp(1, 30))?.0)
+        let mut releases = self.github_page(p, page, limit.clamp(1, 30))?.0;
+        for release in &mut releases {
+            Self::auto_assets(p, release);
+        }
+        Ok(releases)
     }
 
     /// 正式频道优先使用 latest，预发布频道按版本优先级跨页比较。
     pub(super) fn github_latest(&self, p: &Project, channel: Channel) -> Result<Release> {
         if channel == Channel::Stable {
-            let r = release(&self.github_get(p, "/latest")?, &p.repo)?;
+            let mut r = release(&self.github_get(p, "/latest")?, &p.repo)?;
             if r.allowed(channel) {
+                Self::auto_assets(p, &mut r);
                 return Ok(r);
             }
         }
@@ -254,11 +361,21 @@ impl Provider {
                 break;
             }
         }
-        best.ok_or_else(|| Error::new(4, "GitHub 发布列表中没有该频道的有效版本"))
+        let mut best =
+            best.ok_or_else(|| Error::new(4, "GitHub 发布列表中没有该频道的有效版本"))?;
+        Self::auto_assets(p, &mut best);
+        Ok(best)
     }
 
     /// 指定标签必须与返回标签一致，不用最新版代替。
     pub fn by_tag(&self, p: &Project, tag: &str) -> Result<Release> {
+        let mut release = self.github_by_tag(p, tag)?;
+        Self::auto_assets(p, &mut release);
+        Ok(release)
+    }
+
+    /// 按原始标签读取完整发布记录，供自动与手动筛选共用。
+    pub(super) fn github_by_tag(&self, p: &Project, tag: &str) -> Result<Release> {
         let expected = version::parse(tag).map_err(|_| Error::new(2, "无效的版本标签"))?;
         let row = match self.github_get(p, &format!("/tags/{tag}")) {
             Err(e) if e.http_status == Some(404) && !tag.starts_with(['v', 'V']) => {

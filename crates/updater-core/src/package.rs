@@ -51,6 +51,19 @@ pub(crate) fn config(name: &str) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case("config"))
 }
 
+/// 日志、调试数据和本地配置不随发行包替换。
+pub(crate) fn protected(name: &str) -> bool {
+    config(name)
+        || matches!(
+            name.split('/')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "log" | "logs" | "debug"
+        )
+}
+
 /// 检查可用空间，未知时不启动文件替换。
 pub(crate) fn space(dir: &Path, needed: u64) -> Result<()> {
     if fs2::available_space(dir).is_ok_and(|free| free >= needed) {
@@ -58,21 +71,6 @@ pub(crate) fn space(dir: &Path, needed: u64) -> Result<()> {
     } else {
         Err(Error::new(8, "空间不足或无法查询剩余空间"))
     }
-}
-
-/// 读取 PE 的机器类型，不加载代码。
-fn x64(path: &Path) -> io::Result<bool> {
-    let mut f = File::open(path)?;
-    let mut header = [0; 64];
-    f.read_exact(&mut header)?;
-    if &header[..2] != b"MZ" {
-        return Ok(false);
-    }
-    let offset = u32::from_le_bytes(header[60..64].try_into().unwrap());
-    f.seek(SeekFrom::Start(u64::from(offset)))?;
-    let mut pe = [0; 6];
-    f.read_exact(&mut pe)?;
-    Ok(pe == *b"PE\0\0\x64\x86")
 }
 
 /// 核对原始中央目录的条目数，zip 的按名称索引会覆盖同名记录。
@@ -95,29 +93,39 @@ fn unique_records(path: &Path, archive: &ZipArchive<File>) -> io::Result<bool> {
     Ok(&header[..4] != b"PK\x01\x02")
 }
 
-/// 校验已解压项目的身份、版本、入口和附带的更新器。
-pub(crate) fn check_tree(dest: &Path, p: &Project, tag: &str) -> Result<()> {
+/// 在独立目录中确认完整项目，切换前由安装器另行核对用户所选客户端。
+pub(crate) fn inspect(dest: &Path, p: &Project, tag: &str) -> Result<Project> {
     let invalid = || Error::new(7, "整包的项目、版本、客户端或平台不匹配");
     let new = Project::load(dest).map_err(|_| invalid())?;
-    let entry = p.require_entry()?;
+    let entry = new.require_entry().map_err(|_| invalid())?;
     if !p.project.eq_ignore_ascii_case(&new.project)
-        || new.entry != Some(entry)
         || version::parse(&new.current_version).map_err(|_| invalid())? != version::parse(tag)?
-        || !x64(&dest.join(entry)).unwrap_or(false)
+        || new.architecture.as_deref() != Some("x64")
+        || crate::project::pe_architecture(&dest.join(entry)).as_deref() != Some("x64")
     {
         return Err(invalid());
     }
     for file in ["MaaUpdater.exe", "MaaFramework.dll"] {
         let path = dest.join(file);
-        if path.exists() && !x64(&path).unwrap_or(false) {
+        if path.exists() && crate::project::pe_architecture(&path).as_deref() != Some("x64") {
             return Err(invalid());
         }
     }
-    Ok(())
+    Ok(new)
+}
+
+/// 供自动更新使用，未经用户选择的整包只能匹配当前客户端。
+pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<String>> {
+    let files = extract(path, dest)?;
+    let new = inspect(dest, p, tag)?;
+    if new.client != p.client {
+        return Err(Error::new(7, "整包客户端与当前安装不符"));
+    }
+    Ok(files)
 }
 
 /// 检查 ZIP，再在全新目录中逐项解压及校验 CRC，返回发行文件清单。
-pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<String>> {
+pub(crate) fn extract(path: &Path, dest: &Path) -> Result<Vec<String>> {
     let invalid = || Error::new(7, "整包 ZIP 损坏、条目重复或包含链接");
     let disk = || Error::new(8, "无法写入暂存目录");
     let mut archive =
@@ -136,18 +144,35 @@ pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<St
         }
         total = total.checked_add(f.size()).ok_or_else(invalid)?;
     }
+    // 只有整个发行包共享一层外壳且该层含 PI 时，才能安全去掉这层目录。
+    let wrapped = !names.contains("interface.json")
+        && !names.contains("changes.json")
+        && names
+            .iter()
+            .filter_map(|s| s.strip_suffix("/interface.json"))
+            .any(|root| {
+                !root.contains('/')
+                    && names
+                        .iter()
+                        .all(|n| n == root || n.split_once('/').is_some_and(|(dir, _)| dir == root))
+            });
     fs::create_dir(dest).map_err(|_| disk())?;
     space(dest, total)?;
     let mut files = vec![];
     for i in 0..archive.len() {
         let mut f = archive.by_index(i).map_err(|_| invalid())?;
-        let name = f.name().to_owned();
         if f.is_dir() {
             continue;
         }
+        let name = if wrapped {
+            f.name().split_once('/').ok_or_else(invalid)?.1
+        } else {
+            f.name()
+        }
+        .to_owned();
         let size = f.size();
         let mut input = (&mut f).take(size.saturating_add(1));
-        let count = if config(&name) {
+        let count = if protected(&name) {
             io::copy(&mut input, &mut io::sink())
         } else {
             let out = dest.join(&name);
@@ -160,6 +185,5 @@ pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<St
             return Err(invalid());
         }
     }
-    check_tree(dest, p, tag)?;
     Ok(files)
 }

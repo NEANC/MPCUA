@@ -50,12 +50,12 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
     if args.command.is_none() && machine {
         return Err(Error::new(2, "--json 需要配合子命令"));
     }
-    if install::recover(&root)? && !machine {
-        if args.command.is_none() {
-            menu::result_page("恢复完成", || eprintln!("已处理上次中断的安装事务。"));
-        } else {
-            eprintln!("已处理上次中断的安装事务");
-        }
+    let read_only = matches!(
+        args.command.as_ref(),
+        Some(Command::Info | Command::Check(_) | Command::Versions { .. } | Command::Cdk(_))
+    );
+    if args.command.is_some() && !read_only && install::recover(&root)? && !machine {
+        eprintln!("已处理上次中断的安装事务");
     }
     let p = Project::load(&root)?;
     match args.command {
@@ -68,9 +68,12 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
                 value["status"] = json!("ok");
                 value["error"] = json!(null);
                 value["mirror_status"] = json!(p.mirror_status());
+                value["pending"] = json!(install::pending(&p.root)?);
+                value["selection"] = json!(null);
+                value["protected_paths"] = json!(install::protected_paths(&p)?);
                 println!("{value}");
             } else {
-                menu::info(&p)
+                menu::info(&p)?
             }
         }
         Some(Command::Check(query)) => {
@@ -93,14 +96,18 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
             asset,
             threads,
             yes,
+            repair,
         }) => {
             let mode = Mode::command(machine, yes);
             let mut s = query.settings()?;
-            if tag.is_some() || asset.is_some() {
+            if repair && (tag.is_some() || asset.is_some()) {
+                return Err(Error::new(2, "--repair 不能与 --tag 或 --asset 同时使用"));
+            }
+            if tag.is_some() || asset.is_some() || repair {
                 if s.source == Source::Mirrorchyan {
                     return Err(Error::new(
                         2,
-                        "--tag 和 --asset 不能与 MirrorChyan 同时使用",
+                        "--tag、--asset 和 --repair 不能与 MirrorChyan 同时使用",
                     ));
                 }
                 s.source = Source::Github;
@@ -112,10 +119,17 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
                 s.threads = t;
             }
             mode.authorize()?;
+            let p = if repair {
+                install::repair_project(&p)?
+            } else {
+                p
+            };
             p.require_entry()?;
             let provider = Provider::new(&s)?;
             let mut warnings = vec![];
-            let release = if let Some(tag) = tag {
+            let release = if repair {
+                provider.by_tag(&p, &p.current_version)?
+            } else if let Some(tag) = tag {
                 provider.by_tag(&p, &tag)?
             } else {
                 let r = provider.check(&p, s.source, s.channel, &mut warnings)?;
@@ -128,19 +142,25 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
             if !machine {
                 preview(&p, &release)
             }
-            Session {
+            let mut session = Session {
                 settings: s,
                 key,
                 ..Default::default()
+            };
+            if repair {
+                session.repair(&p, release, mode)?;
+            } else {
+                session.install(&p, &provider, release, mode, asset.as_deref(), warnings)?;
             }
-            .install(&p, &provider, release, mode, asset.as_deref(), warnings)?;
         }
         Some(Command::Versions { net, page }) => {
             let rows = Provider::new(&net.settings()?)?.versions(&p, page)?;
             if machine {
                 println!(
                     "{}",
-                    json!({"status":"ok","page":page,"versions":rows,"error":null})
+                    json!({"status":"ok","page":page,"versions":rows,"client":p.client,
+                    "architecture":p.architecture,"selection":null,"reason":p.reason,
+                    "protected_paths":install::protected_paths(&p)?,"error":null})
                 )
             } else {
                 versions(&p, &rows, page)
@@ -179,7 +199,7 @@ fn startup_error(error: &Error) {
              请使用 --project 命令指定项目目录。\n\n\
              或将更新器放入项目安装目录。\n\
              确认以下三个文件在同一文件夹内，然后重新双击更新器。\n\n\
-             MaaPiCli.exe（M9A 项目使用 M9A.exe）\n\
+             客户端程序（例如 MaaPiCli.exe 或 M9A.exe）\n\
              interface.json\n\
              MaaUpdater.exe"
         );
