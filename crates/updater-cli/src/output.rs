@@ -47,17 +47,28 @@ fn summary_lines() {
 /// 显示目标版本、下载信息和短更新日志。
 pub fn preview(p: &Project, r: &Release) {
     println!(
-        "  当前版本    {}\n  目标版本    {}\n  版本来源    {}",
+        "  当前客户端  {}\n  运行平台    Windows {}\n  当前版本    {}\n  目标版本    {}\n  版本来源    {}",
+        p.client.as_deref().unwrap_or("未知"),
+        p.architecture.as_deref().unwrap_or("未知"),
         p.current_version,
         r.tag,
         source(r.source)
     );
     for a in &r.assets {
         println!(
-            "  {}    {}    {}",
+            "  {}    {}    {}    {}    {}    {}",
             a.name,
+            a.repo,
+            a.client.as_deref().unwrap_or("未标记"),
+            if a.incremental_from.is_some() {
+                "增量"
+            } else {
+                "全量"
+            },
             download_size(a.size),
-            if a.sha256.is_some() {
+            if let Some(reason) = a.reason.as_deref() {
+                reason
+            } else if a.sha256.is_some() {
                 "SHA-256"
             } else {
                 "缺少 SHA-256，禁止安装"
@@ -65,7 +76,7 @@ pub fn preview(p: &Project, r: &Release) {
         )
     }
     if r.source == Source::Github && r.assets.is_empty() {
-        println!("  未找到 Windows x64 CLI 完整包")
+        println!("  未找到匹配当前客户端的 Windows x64 整包")
     }
     let summary = short_notes(&r.notes);
     if !summary.is_empty() {

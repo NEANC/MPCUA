@@ -29,6 +29,11 @@ fn github_asset_api() {
     let d = tempfile::tempdir().unwrap();
     let asset = Asset {
         name: "test.zip".into(),
+        repo: String::new(),
+        client: None,
+        architecture: None,
+        reason: None,
+        incremental_from: None,
         size: Some(2),
         sha256: None,
         url: format!("http://{addr}/browser"),
@@ -102,6 +107,11 @@ fn transfer_modes() {
             &client,
             &Asset {
                 name: "test.zip".into(),
+                repo: String::new(),
+                client: None,
+                architecture: None,
+                reason: None,
+                incremental_from: None,
                 size: Some(8),
                 sha256: None,
                 url,

@@ -7,6 +7,7 @@ use std::path::Path;
 
 #[derive(serde::Serialize)]
 pub struct Backup {
+    pub client: Option<String>,
     pub version: String,
     pub created: i64,
 }
@@ -25,9 +26,10 @@ fn snapshot(root: &Path) -> Result<Option<Snapshot>> {
         .map_err(|_| Error::new(9, "无法读取备份记录"))
 }
 
-/// 仅展示版本和时间。
+/// 展示回滚将恢复的客户端、版本和时间。
 pub fn info(root: &Path) -> Result<Option<Backup>> {
     Ok(snapshot(root)?.map(|s| Backup {
+        client: s.client(),
         version: s.version,
         created: s.created,
     }))

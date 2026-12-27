@@ -86,7 +86,7 @@ impl Provider {
         Ok(body["data"].take())
     }
 
-    /// 空 CDK 时只读取版本和更新说明，授权时必须是有 SHA-256 的 HTTPS 完整包。
+    /// 空 CDK 时只读取版本和更新说明，授权响应必须符合整包或增量包约定。
     pub(super) fn mirror_release(
         &self,
         p: &Project,
@@ -94,8 +94,8 @@ impl Provider {
         key: &str,
         startup: bool,
     ) -> Result<Release> {
-        // 带本地版本检查，实际申请整包时留空，避免签发增量包。
-        let current = if startup || key.is_empty() {
+        // 启动授权继续报告实际版本，普通授权仅在本地基线可信时请求增量。
+        let current = if startup || key.is_empty() || crate::install::incremental_ready(p) {
             &p.current_version
         } else {
             ""
@@ -121,35 +121,62 @@ impl Provider {
             if startup {
                 r.notes =
                     Self::startup_notes(data["release_note"].as_str().unwrap_or_default(), key);
-                // 主线只安装完整包。增量响应仅用于展示，用户选择更新后再取同版本整包。
-                if !version::newer(&r.tag, &p.current_version)?
-                    || url.is_empty()
-                    || data["update_type"] == "incremental"
-                {
+                if !version::newer(&r.tag, &p.current_version)? {
+                    return Ok(r);
+                }
+                if data["update_type"] != "incremental" && url.is_empty() {
                     return Ok(r);
                 }
             }
             let hash = data["sha256"].as_str().and_then(digest);
             let size = data["filesize"].as_u64();
-            if data["update_type"] != "full"
-                || (p.multiplatform == Some(true)
-                    && (data["os"]
+            let platform_ok = p.multiplatform != Some(true)
+                || (data["os"]
+                    .as_str()
+                    .is_none_or(|v| matches!(v, "windows" | "win"))
+                    && data["arch"]
                         .as_str()
-                        .is_some_and(|v| !matches!(v, "windows" | "win"))
-                        || data["arch"].as_str().is_some_and(|v| v != "amd64")))
-                || !valid_url(url)
-                || hash.is_none()
-                || (!data["filesize"].is_null() && size.unwrap_or_default() == 0)
-            {
+                        .is_none_or(|v| matches!(v, "amd64" | "x64" | "x86_64")));
+            let valid = platform_ok
+                && valid_url(url)
+                && hash.is_some()
+                && (data["filesize"].is_null() || size.unwrap_or_default() > 0);
+            if !valid || !matches!(data["update_type"].as_str(), Some("full" | "incremental")) {
                 return Err(Error::new(
                     7,
-                    "MirrorChyan 整包的平台、HTTPS 地址、文件大小或 SHA-256 无效",
+                    "MirrorChyan 包型、平台、HTTPS 地址、文件大小或 SHA-256 无效",
                 ));
             }
+            // 标准响应不含起点，必须绑定到本次实际发送的 current_version。
+            let incremental_from = if data["update_type"] == "incremental" {
+                let from = match data.get("incremental_from") {
+                    None => current,
+                    Some(value) => value
+                        .as_str()
+                        .ok_or_else(|| Error::new(7, "镜像返回了无效的增量起始版本"))?,
+                };
+                Some(from.to_owned())
+            } else {
+                None
+            };
+            let reason = incremental_from.as_ref().and_then(|from| {
+                (current.is_empty() || from != current || !crate::install::incremental_ready(p))
+                    .then(|| "增量包缺少匹配的可信本地基线".into())
+            });
             r.assets.push(Asset {
-                name: "MirrorChyan.zip".into(),
+                repo: "MirrorChyan".into(),
+                name: if incremental_from.is_some() {
+                    "MirrorChyan.incremental.zip"
+                } else {
+                    "MirrorChyan.zip"
+                }
+                .into(),
                 size,
                 sha256: hash,
+                client: None,
+                architecture: Some("x64".into()),
+                incremental_from,
+                reason,
                 url: url.to_owned(),
                 api_url: None,
             });

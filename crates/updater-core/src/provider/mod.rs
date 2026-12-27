@@ -60,11 +60,16 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq)]
 pub struct Asset {
+    pub repo: String,
     pub name: String,
     pub size: Option<u64>,
     pub sha256: Option<String>,
+    pub client: Option<String>,
+    pub architecture: Option<String>,
+    pub incremental_from: Option<String>,
+    pub reason: Option<String>,
     #[serde(skip)]
     pub(crate) url: String,
     #[serde(skip)]
@@ -81,11 +86,16 @@ impl std::fmt::Debug for Asset {
 }
 
 impl Asset {
+    /// 允许无客户端标记的整包进入下载核验，其身份仍由安装前预检确认。
+    fn downloadable(&self) -> bool {
+        self.reason.is_none() && self.sha256.is_some() && valid_url(&self.url)
+    }
+
     /// 开始下载前拒绝无有效摘要或非 HTTPS 的候选包。
     pub fn checked_hash(&self) -> Result<&str> {
-        self.sha256
-            .as_deref()
-            .filter(|_| valid_url(&self.url))
+        self.downloadable()
+            .then_some(self.sha256.as_deref())
+            .flatten()
             .ok_or_else(|| Error::new(7, "缺少可信的 SHA-256 或 HTTPS 下载地址，禁止安装"))
     }
 }
@@ -114,15 +124,25 @@ impl Release {
     pub fn select(&self, name: Option<&str>) -> Result<&Asset> {
         match name {
             Some(name) => {
-                let mut found = self.assets.iter().filter(|a| a.name == name);
+                let mut found = self
+                    .assets
+                    .iter()
+                    .filter(|a| a.name == name && a.downloadable());
                 match (found.next(), found.next()) {
                     (Some(a), None) => Ok(a),
                     _ => Err(Error::new(5, "指定文件不在候选中或名称不唯一")),
                 }
             }
             None => match &self.assets[..] {
-                [a] => Ok(a),
-                [] => Err(Error::new(5, "没有匹配的 Windows x64 CLI 完整 ZIP 包")),
+                [a] if a.downloadable() => Ok(a),
+                [_] => Err(Error::new(
+                    7,
+                    "发行包缺少安装所需的可信身份、架构或摘要证据",
+                )),
+                [] => Err(Error::new(
+                    5,
+                    "没有匹配当前客户端的 Windows x64 完整 ZIP 包",
+                )),
                 _ => Err(Error::new(
                     5,
                     "存在多个候选发行包，请使用 --asset 指定完整文件名",
@@ -267,7 +287,7 @@ impl Provider {
         self.check(p, source, channel, warnings)
     }
 
-    /// 复用已验证整包或为所选版本授权，包验证错误不触发回退。
+    /// 复用已验证授权包或为所选版本授权，增量回退沿用原标签。
     pub fn resolve(
         &self,
         p: &Project,
@@ -278,26 +298,143 @@ impl Provider {
         warnings: &mut Vec<Error>,
     ) -> Result<Release> {
         p.require_entry()?;
-        if r.source == Source::Github || !r.assets.is_empty() {
+        if r.source == Source::Github {
             return Ok(r);
         }
-        if !key.is_empty() {
-            match self.mirror_release(p, channel, key, false) {
-                Ok(a) if version::parse(&r.tag)? == version::parse(&a.tag)? => return Ok(a),
-                Ok(_) => {
-                    let e = Error::new(4, "镜像授权版本发生变化，停止使用该授权");
-                    if source != Source::Auto {
-                        return Err(e);
+        if source == Source::Github {
+            return self.by_tag(p, &r.tag);
+        }
+        if !r.assets.is_empty() || !key.is_empty() {
+            let expected_tag = r.tag.clone();
+            let authorized = if r.assets.is_empty() {
+                match self.mirror_release(p, channel, key, false) {
+                    Ok(authorized) => authorized,
+                    Err(error) if source == Source::Auto && error.code != 7 => {
+                        warnings.push(error);
+                        return self
+                            .by_tag(p, &expected_tag)
+                            .map_err(|error| fallback_error(error, warnings));
                     }
-                    warnings.push(e)
+                    Err(error) => return Err(error),
                 }
-                Err(e) if source == Source::Auto && e.code != 7 => warnings.push(e),
-                Err(e) => return Err(e),
+            } else {
+                r
+            };
+            if version::parse(&expected_tag)? != version::parse(&authorized.tag)? {
+                let error = Error::new(4, "镜像授权版本发生变化，改用原标签的 GitHub 全量包");
+                if source != Source::Auto {
+                    return Err(error);
+                }
+                warnings.push(error);
+                return self
+                    .by_tag(p, &expected_tag)
+                    .map_err(|error| fallback_error(error, warnings));
             }
-        } else if source == Source::Mirrorchyan {
-            return Err(Error::new(11, "下载镜像整包需要 CDK"));
+            if let Some(asset) = authorized.assets.first()
+                && asset.incremental_from.is_some()
+            {
+                let baseline_ok = asset.reason.is_none()
+                    && crate::install::incremental_ready(p)
+                    && asset.incremental_from.as_deref() == Some(p.current_version.as_str());
+                if baseline_ok {
+                    return Ok(Self::bind_mirror_asset(p, authorized));
+                }
+                let error = Error::new(7, "增量包没有与当前安装匹配的可信基线");
+                if source != Source::Auto {
+                    return Err(error);
+                }
+                warnings.push(error);
+                return self
+                    .by_tag(p, &expected_tag)
+                    .map_err(|error| fallback_error(error, warnings));
+            }
+            let hash = authorized.select(None)?.checked_hash()?.to_owned();
+            if crate::install::trusted_mirror(p) {
+                return Ok(Self::bind_mirror_asset(p, authorized));
+            }
+            let github = match self.by_tag(p, &authorized.tag) {
+                Ok(github) => github,
+                Err(e) if source == Source::Auto => {
+                    warnings.push(Error::new(
+                        7,
+                        "无法核对同版本 GitHub 整包摘要，停止镜像安装",
+                    ));
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            let github_hash = github
+                .select(None)
+                .and_then(Asset::checked_hash)
+                .map(str::to_owned);
+            if github_hash.is_ok_and(|value| value == hash) {
+                return Ok(Self::bind_mirror_asset(p, authorized));
+            }
+            let error = Error::new(
+                7,
+                "MirrorChyan 与同版本 GitHub 整包摘要不一致或缺少核验依据",
+            );
+            if source != Source::Auto {
+                return Err(error);
+            }
+            warnings.push(error);
+            return Ok(github);
+        }
+        if source == Source::Mirrorchyan {
+            return Err(Error::new(11, "使用 MirrorChyan 下载需要 CDK"));
         }
         self.by_tag(p, &r.tag)
             .map_err(|e| fallback_error(e, warnings))
+    }
+
+    /// 复用已经授权的镜像资产，不会重新请求签名下载链接。
+    pub fn confirmed_mirror(&self, p: &Project, r: &Release) -> Result<Option<Asset>> {
+        if r.source != Source::Mirrorchyan || r.assets.is_empty() {
+            return Ok(None);
+        }
+        let confirmed = self.resolve(
+            p,
+            r.clone(),
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "",
+            &mut Vec::new(),
+        )?;
+        Ok(Some(confirmed.select(None)?.clone()))
+    }
+
+    /// 将已通过同版核验的镜像包绑定到当前客户端和架构。
+    fn bind_mirror_asset(p: &Project, mut release: Release) -> Release {
+        if let Some(asset) = release.assets.first_mut() {
+            asset.repo = "MirrorChyan".into();
+            asset.client = p.client.clone();
+            asset.architecture = p.architecture.clone();
+        }
+        release
+    }
+
+    /// 返回指定标签的全部 GitHub 包体，供手动选包页展示。
+    pub fn manual_assets(&self, p: &Project, tag: &str) -> Result<Vec<Asset>> {
+        let repos = if p.adapted && p.project.eq_ignore_ascii_case("m9a") {
+            vec!["MAA1999/M9A".to_owned(), "MAA1999/m9a-cli".to_owned()]
+        } else {
+            vec![p.repo.clone()]
+        };
+        let mut assets = Vec::new();
+        for repo in repos.into_iter().filter(|repo| !repo.is_empty()) {
+            let mut project = p.clone();
+            project.repo = repo;
+            match self.github_by_tag(&project, tag) {
+                Ok(release) => assets.extend(release.assets),
+                Err(error) if error.http_status == Some(404) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for a in &mut assets {
+            if a.reason.is_none() && a.sha256.is_none() {
+                a.reason = Some("缺少 SHA-256".into());
+            }
+        }
+        Ok(assets)
     }
 }

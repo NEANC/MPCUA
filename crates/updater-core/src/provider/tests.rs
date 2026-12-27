@@ -49,6 +49,11 @@ fn authorized_metadata() {
             "",
             json!({"code":0,"data":{"version_name":"v2","release_note":"private","url":"https://example.org/file?key=private","sha256":"a".repeat(64),"update_type":"full","filesize":100,"cdk_expired_time":2000000000}}),
         ),
+        (
+            200,
+            "",
+            json!({"tag_name":"v2","assets":[{"name":"Demo-win-x64-v2-PiCLI.zip","browser_download_url":"https://github.com/full","digest":format!("sha256:{}", "a".repeat(64))}]}),
+        ),
     ]);
     let mut w = vec![];
     let r = p
@@ -59,7 +64,7 @@ fn authorized_metadata() {
         .unwrap();
     assert_eq!(ready.expires, Some(2000000000));
     assert_eq!(ready.select(None).unwrap().size, Some(100));
-    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert_eq!(sent.lock().unwrap().len(), 3);
     assert!(!serde_json::to_string(&ready).unwrap().contains("private"));
     assert!(!format!("{ready:?}").contains("private"));
 }
@@ -122,7 +127,7 @@ fn demo() -> Project {
         project: "Demo".into(),
         label: "Demo".into(),
         current_version: "v1.0".into(),
-        entry: Some("MaaPiCli.exe"),
+        entry: Some("MaaPiCli.exe".into()),
         root: ".".into(),
         adapted: false,
         declared_repo: "org/demo".into(),
@@ -131,7 +136,156 @@ fn demo() -> Project {
         rid: Some("Demo-picli".into()),
         multiplatform: Some(true),
         mirror_enabled: true,
+        client: Some("PiCLI".into()),
+        architecture: Some("x64".into()),
+        reason: None,
+        cli_paths: Vec::new(),
     }
+}
+
+/// 已识别 MWU 的项目可以看到 7z 包及原因，但自动和手动选包都不能安装它。
+#[test]
+fn mwu_7z_is_visible_but_not_installable() {
+    let tag = "v0.23.0";
+    let name = "MWU-win-x86_64-v0.23.0.7z";
+    let release = json!({"tag_name":tag, "assets":[{
+        "name": name,
+        "browser_download_url": format!("https://github.com/ravizhan/MWU/releases/download/{tag}/{name}"),
+        "digest": format!("sha256:{}", "a".repeat(64))
+    }]});
+    let (api, _) = server(vec![(200, "", release.clone()), (200, "", release)]);
+    let mut p = demo();
+    p.client = Some("MWU".into());
+    p.entry = Some("MWU.exe".into());
+
+    let items = api.manual_assets(&p, tag).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].client.as_deref(), Some("MWU"));
+    assert_eq!(items[0].reason.as_deref(), Some("当前仅支持 ZIP 完整包"));
+    assert!(items[0].checked_hash().is_err());
+    let auto = api.by_tag(&p, tag).unwrap();
+    assert_eq!(auto.select(None).unwrap_err().code, 5);
+    assert_eq!(auto.select(Some(name)).unwrap_err().code, 5);
+}
+
+/// M9A 手动列表合并两个官方仓库，保留客户端和不可安装原因。
+#[test]
+fn manual_assets_lists_both_m9a_repositories() {
+    let names = [
+        "M9A-win-x64-v2-MXU.zip",
+        "M9A-win-x64-v2-MFAA.zip",
+        "M9A-win-x64-v2-PiCLI.zip",
+        "M9A-linux-x64-v2-MXU.zip",
+        "M9A-win-x64-v2.zip",
+        "M9A-win-x64-v2-MXU-MFAA.zip",
+        "M9A-win-linux-x64-v2-MXU.zip",
+        "M9A-win-x64-arm64-v2-MXU.zip",
+    ];
+    let assets = names
+        .map(|name| json!({"name":name,"browser_download_url":format!("https://github.com/{name}"),"digest":format!("sha256:{}", "a".repeat(64))}));
+    let (api, requests) = server(vec![
+        (
+            200,
+            "",
+            json!({"tag_name":"v2","assets":[assets[0].clone(),assets[1].clone()]}),
+        ),
+        (
+            200,
+            "",
+            json!({"tag_name":"v2","assets":[assets[2].clone(),assets[3].clone(),assets[4].clone(),assets[5].clone(),assets[6].clone(),assets[7].clone()]}),
+        ),
+    ]);
+    let mut p = demo();
+    p.project = "M9A".into();
+    p.adapted = true;
+    p.declared_repo = "MAA1999/M9A".into();
+    p.repo = "MAA1999/m9a-cli".into();
+
+    let found = api.manual_assets(&p, "v2").unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(found.len(), 8);
+    assert_eq!(found[0].client.as_deref(), Some("MXU"));
+    assert_eq!(found[1].client.as_deref(), Some("MFAA"));
+    assert_eq!(found[2].client.as_deref(), Some("PiCLI"));
+    assert_eq!(found[0].repo, "MAA1999/M9A");
+    assert_eq!(found[2].repo, "MAA1999/m9a-cli");
+    assert_eq!(
+        found[3].reason.as_deref(),
+        Some("当前仅支持 Windows x64 整包")
+    );
+    assert_eq!(found[4].client, None);
+    assert!(found[4].reason.is_none());
+    assert_eq!(found[5].client, None);
+    assert_eq!(found[5].reason.as_deref(), Some("文件名包含多个客户端标记"));
+    assert_eq!(found[6].reason.as_deref(), Some("文件名包含多个平台标记"));
+    assert_eq!(found[7].reason.as_deref(), Some("文件名包含多个架构标记"));
+    assert!(found[4].checked_hash().is_ok());
+    assert!(found.iter().all(|asset| asset.incremental_from.is_none()));
+}
+
+/// 未建立镜像绑定时仅复用摘要与同标签 GitHub 整包一致的授权包。
+#[test]
+fn mirror_full_requires_same_tag_github_hash() {
+    let digest = "a".repeat(64);
+    let (api, requests) = server(vec![
+        (200, "", json!({"code":0,"data":{"version_name":"v2"}})),
+        (
+            200,
+            "",
+            json!({"code":0,"data":{"version_name":"v2","url":"https://mirror.example/full","sha256":"b".repeat(64),"update_type":"full","filesize":100}}),
+        ),
+        (
+            200,
+            "",
+            json!({"tag_name":"v2","assets":[{"name":"Demo-win-x64-v2-PiCLI.zip","browser_download_url":"https://github.com/full","digest":format!("sha256:{digest}")}]}),
+        ),
+    ]);
+    let mut warnings = Vec::new();
+    let release = api
+        .check(&demo(), Source::Auto, Channel::Stable, &mut warnings)
+        .unwrap();
+    let resolved = api
+        .resolve(
+            &demo(),
+            release,
+            Source::Auto,
+            Channel::Stable,
+            "key",
+            &mut warnings,
+        )
+        .unwrap();
+    assert_eq!(resolved.source, Source::Github);
+    assert_eq!(
+        resolved.select(None).unwrap().sha256.as_deref(),
+        Some(digest.as_str())
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.message.contains("摘要不一致"))
+    );
+}
+
+/// 唯一无标记包可进入预检，并列其他客户端包时自动选包停止。
+#[test]
+fn unmarked_asset_selection_requires_no_client_conflict() {
+    let make = |name: &str| json!({"name":name,"browser_download_url":format!("https://github.com/{name}"),"digest":format!("sha256:{}", "a".repeat(64))});
+    let (api, _) = server(vec![(
+        200,
+        "",
+        json!({"tag_name":"v2","assets":[make("Demo-win-x64-v2.zip")]}),
+    )]);
+    let release = api.by_tag(&demo(), "v2").unwrap();
+    assert!(release.select(None).unwrap().checked_hash().is_ok());
+
+    let (api, _) = server(vec![(
+        200,
+        "",
+        json!({"tag_name":"v2","assets":[make("Demo-win-x64-v2.zip"),make("Demo-win-x64-v2-MXU.zip")]}),
+    )]);
+    let release = api.by_tag(&demo(), "v2").unwrap();
+    assert_eq!(release.select(None).unwrap_err().code, 7);
 }
 
 /// 免 CDK 检测和授权只各发一次，失败后锁定原标签。
@@ -243,7 +397,7 @@ fn channel_and_assets() {
     assert_eq!(r.assets.len(), 2);
     assert_eq!(r.select(None).unwrap_err().code, 5);
     assert!(r.select(Some(names[0])).unwrap().sha256.is_some());
-    assert!(r.select(Some(names[1])).unwrap().sha256.is_none());
+    assert_eq!(r.select(Some(names[1])).unwrap_err().code, 5);
     assert_eq!(r.select(Some(names[2])).unwrap_err().code, 5);
 }
 
@@ -336,17 +490,24 @@ fn menu_page_size() {
 fn startup_authorized_release_is_reused() {
     let mut project = demo();
     project.current_version = "v1".into();
-    let (api, sent) = server(vec![(
-        200,
-        "",
-        json!({"code":0,"data":{
-            "version_name":"v2",
-            "release_note":"普通摘要\n私密 CDK hidden-key\n下载 https://cdn.example/package?token=signed",
-            "cdk_expired_time":2000000000,
-            "url":"https://cdn.example/package?token=signed",
-            "sha256":"a".repeat(64),"update_type":"full","filesize":100
-        }}),
-    )]);
+    let (api, sent) = server(vec![
+        (
+            200,
+            "",
+            json!({"code":0,"data":{
+                "version_name":"v2",
+                "release_note":"普通摘要\n私密 CDK hidden-key\n下载 https://cdn.example/package?token=signed",
+                "cdk_expired_time":2000000000,
+                "url":"https://cdn.example/package?token=signed",
+                "sha256":"a".repeat(64),"update_type":"full","filesize":100
+            }}),
+        ),
+        (
+            200,
+            "",
+            json!({"tag_name":"v2","assets":[{"name":"Demo-win-x64-v2-PiCLI.zip","browser_download_url":"https://github.com/full","digest":format!("sha256:{}", "a".repeat(64))}]}),
+        ),
+    ]);
     let mut warnings = Vec::new();
     let release = api
         .check_for_startup(
@@ -372,7 +533,7 @@ fn startup_authorized_release_is_reused() {
         )
         .unwrap();
     assert_eq!(ready.source, Source::Mirrorchyan);
-    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(sent.lock().unwrap().len(), 2);
     assert!(!serde_json::to_string(&ready).unwrap().contains("signed"));
     assert!(!format!("{ready:?}").contains("signed"));
 }
@@ -536,9 +697,9 @@ fn startup_without_mirror() {
     );
 }
 
-/// 启动收到增量时仅保留版本信息，安装时须按原标签重新获取整包。
+/// 启动收到没有可信基线的增量时，自动模式回退同标签 GitHub 且不重复授权。
 #[test]
-fn startup_patch_never_installed_as_full() {
+fn startup_patch_without_baseline_falls_back_without_reauthorization() {
     let (api, sent) = server(vec![
         (
             200,
@@ -548,7 +709,7 @@ fn startup_patch_never_installed_as_full() {
         (
             200,
             "",
-            json!({"code":0,"data":{"version_name":"v2","update_type":"full","url":"https://cdn.example/full","sha256":"a".repeat(64)}}),
+            json!({"tag_name":"v2","assets":[{"name":"Demo-win-x64-v2-PiCLI.zip","browser_download_url":"https://github.com/full","digest":format!("sha256:{}", "a".repeat(64))}]}),
         ),
     ]);
     let mut warnings = vec![];
@@ -561,7 +722,7 @@ fn startup_patch_never_installed_as_full() {
             &mut warnings,
         )
         .unwrap();
-    assert!(release.assets.is_empty());
+    assert!(!release.assets[0].downloadable());
     let ready = api
         .resolve(
             &demo(),
@@ -572,9 +733,118 @@ fn startup_patch_never_installed_as_full() {
             &mut warnings,
         )
         .unwrap();
-    assert_eq!(ready.select(None).unwrap().url, "https://cdn.example/full");
-    assert!(sent.lock().unwrap()[1].contains("current_version=&cdk=secret"));
-    assert!(warnings.is_empty());
+    assert_eq!(ready.source, Source::Github);
+    assert_eq!(ready.select(None).unwrap().url, "https://github.com/full");
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("current_version=v1.0&cdk=secret"));
+    assert!(requests[1].contains("/releases/tags/v2 "));
+    assert_eq!(warnings.len(), 1);
+}
+
+/// 显式镜像模式拒绝没有可信基线的增量授权。
+#[test]
+fn startup_patch_without_baseline_rejected_in_mirror_mode() {
+    let (api, sent) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","incremental_from":"v1.0","url":"https://cdn.example/patch","sha256":"b".repeat(64),"filesize":100}}),
+    )]);
+    let mut warnings = vec![];
+    let release = api
+        .check_for_startup(
+            &demo(),
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut warnings,
+        )
+        .unwrap();
+    assert!(
+        api.resolve(
+            &demo(),
+            release,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut warnings,
+        )
+        .is_err()
+    );
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+/// 可信镜像基线只授权一次，并且增量来源必须精确匹配当前版本。
+#[test]
+fn startup_patch_uses_matching_trusted_baseline() {
+    let fixture = crate::install::tests::mirror_fixture();
+    let project = Project::load(fixture.path()).unwrap();
+    let (api, sent) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","url":"https://cdn.example/patch","sha256":"b".repeat(64),"filesize":100}}),
+    )]);
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap();
+    assert_eq!(release.assets[0].incremental_from.as_deref(), Some("v1"));
+    let confirmed = api.confirmed_mirror(&project, &release).unwrap().unwrap();
+    assert_eq!(confirmed.incremental_from.as_deref(), Some("v1"));
+    let ready = api
+        .resolve(
+            &project,
+            release,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        ready.select(None).unwrap().incremental_from.as_deref(),
+        Some("v1")
+    );
+    let requests = sent.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("current_version=v1&cdk=secret"));
+}
+
+/// 基线不匹配的增量包不得成为可安装候选。
+#[test]
+fn startup_patch_rejects_mismatched_baseline() {
+    let fixture = crate::install::tests::mirror_fixture();
+    let project = Project::load(fixture.path()).unwrap();
+    let (api, _) = server(vec![(
+        200,
+        "",
+        json!({"code":0,"data":{"version_name":"v2","update_type":"incremental","incremental_from":"v0","url":"https://cdn.example/patch","sha256":"b".repeat(64),"filesize":100}}),
+    )]);
+    let release = api
+        .check_for_startup(
+            &project,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .unwrap();
+    assert!(
+        api.resolve(
+            &project,
+            release,
+            Source::Mirrorchyan,
+            Channel::Stable,
+            "secret",
+            &mut vec![],
+        )
+        .is_err()
+    );
 }
 
 /// 启动返回的异常整包与正常授权路径一样必须停止，不能触发来源回退。
@@ -606,4 +876,18 @@ fn cdk_rejects_missing_version() {
         (200, "", json!({"code":0, "data":{}})),
     ]);
     assert!(api.check_cdk(&demo(), Channel::Stable, "test-key").is_err());
+}
+
+/// 同一客户端的 ARM64 和 Linux 资产不得挤掉唯一可用的 Windows x64 整包。
+#[test]
+fn same_client_other_platforms() {
+    for suffix in ["-PiCLI", ""] {
+        let rows=["win-x86_64","win-aarch64","linux-x64"].map(|os|json!({"name":format!("Demo-{os}-v2{suffix}.zip"),"browser_download_url":"https://github.com/file","digest":format!("sha256:{}","f".repeat(64))}));
+        let (api, _) = server(vec![(200, "", json!({"tag_name":"v2","assets":rows}))]);
+        let r = api.by_tag(&demo(), "v2").unwrap();
+        assert_eq!(
+            r.select(None).unwrap().name,
+            format!("Demo-win-x86_64-v2{suffix}.zip")
+        );
+    }
 }
