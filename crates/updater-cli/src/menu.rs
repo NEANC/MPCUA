@@ -379,9 +379,11 @@ fn cdk_details(p: &Project, session: &Session, next: &str) -> String {
     let storage = match session.storage {
         _ if session.key.is_empty() => "—",
         CdkStorage::Temporary => "仅本次使用（环境变量）",
+        #[cfg(windows)]
+        CdkStorage::Entered if !session.authorization_failed => "保存未确认，按 C 重试",
         CdkStorage::Entered => "本次输入未保存（原记录不变）",
         #[cfg(windows)]
-        CdkStorage::Saved => "Windows 凭据管理器（已加密）",
+        CdkStorage::Saved => "本地密文，密钥存于 Windows 凭据管理器",
     };
     format!(
         "  MirrorChyan 状态    {}{next}  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}",
@@ -399,7 +401,9 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
         println!("{}\n", cdk_details(p, session, "\n"));
         println!("  回车后按 MirrorChyan 最新版本查询 CDK 状态。");
         #[cfg(windows)]
-        println!("  验证通过后加密保存到 Windows 凭据管理器，失败保留原凭据。");
+        println!(
+            "  验证通过后，密文保存到 .maa-updater\\cdk.dat。\n  密钥经 DPAPI 保护后存入 Windows 凭据管理器。验证失败时保留原凭据。"
+        );
         println!("\n  支持粘贴，括号内为输入字符数。");
         println!("  按 ← / → 移动光标，按退格或 Delete 删除。");
         let key = match read_key() {
@@ -448,7 +452,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
             println!("\n  已接收 CDK（{} 个字符）", target.key.chars().count());
         }
         if let Some(e) = save_error {
-            eprintln!("  保存失败，新 CDK 仅本次使用，按 C 重试。{e}");
+            eprintln!("  新 CDK 本次可用，但未能确认保存成功。{e}");
         } else if enter && target.authorization_failed {
             println!("  本次输入未生效，返回后保持原有 CDK 状态。");
         }
@@ -463,7 +467,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
     Ok(false)
 }
 
-/// 先清空当前会话，磁盘删除失败时明确提示，避免误认为已彻底清除。
+/// 先清空当前会话，任一处删除失败都提示重试。
 fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
     session.key = Default::default();
     session.cdk = CdkStatus::Unchecked;
@@ -473,7 +477,7 @@ fn clear_cdk(p: &Project, session: &mut Session) -> Result<()> {
     install::credentials::clear(p).map_err(|e| {
         Error::new(
             11,
-            format!("本次 CDK 已清空，但本机凭据未删除，下次可能重新加载。{e}"),
+            format!("当前会话已清空，本机 CDK 清除未完成。{e}\n  解决问题后按 X 重试。"),
         )
     })?;
     result_page("清除 CDK", || {
@@ -508,13 +512,15 @@ fn rollback_menu(p: &Project) -> Result<()> {
 #[test]
 #[cfg(windows)]
 fn cdk_autosave() {
+    use std::os::windows::fs::OpenOptionsExt;
     use updater_core::install::credentials;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("interface.json"),
-        r#"{"interface_version":2,"name":"demo","github":"x/p","version":"v1"}"#,
+        r#"{"interface_version":2,"name":"demo","github":"x/p","version":"v1","mirrorchyan_rid":"demo-picli","mirrorchyan_multiplatform":true}"#,
     )
     .unwrap();
+    std::fs::write(dir.path().join("MaaPiCli.exe"), b"fixture").unwrap();
     let p = Project::load(dir.path()).unwrap();
     let mut session = Session {
         key: String::from("private-env").into(),
@@ -540,6 +546,16 @@ fn cdk_autosave() {
     session.checked_cdk(&p, Some(1)).unwrap();
     assert!(session.authorization_failed);
     assert!(matches!(session.storage, CdkStorage::Entered));
+    let invalid = cdk_details(&p, &session, "\n");
+    assert_eq!(credentials::load(&p).unwrap().unwrap(), original);
+    let held = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(p.root.join(".maa-updater/cdk.dat"))
+        .unwrap();
+    assert!(session.checked_cdk(&p, until).is_err());
+    let unconfirmed = cdk_details(&p, &session, "\n");
+    drop(held);
     assert_eq!(credentials::load(&p).unwrap().unwrap(), original);
     session.checked_cdk(&p, until).unwrap();
     assert!(!session.authorization_failed);
@@ -549,6 +565,8 @@ fn cdk_autosave() {
         "private-second"
     );
     credentials::clear(&p).unwrap();
+    assert!(invalid.contains("原记录不变"));
+    assert!(unconfirmed.contains("保存未确认") && !unconfirmed.contains("原记录不变"));
 }
 
 /// 浏览 GitHub 的整页发行记录，允许直接输入标签。
@@ -912,7 +930,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             }
             Ok(None) => (),
             Err(e) => result_page("读取 CDK 失败", || {
-                eprintln!("无法读取已保存的 CDK，原凭据已保留。按 5 重新输入或使用 GitHub。{e}")
+                eprintln!("{e}\n  本次未加载 CDK。按 5 重新配置，按 X 清除，或继续匿名检查。")
             }),
         }
     }

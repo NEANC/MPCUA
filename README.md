@@ -56,9 +56,19 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 
 按 `5` 输入 CDK，星号和计数显示输入进度。支持方向键、退格、Delete 和 Esc。回车后先匿名获取最新标签，再带 CDK 按该标签查询。`C` 和 `cdk check` 采用同样的查询方式。若两次请求之间恰逢发版，仍可能返回下载地址并扣次。接口没有提供有效期时显示「未知」。验证失败或已过期时保留原凭据。
 
-Windows 菜单会把通过验证的手动输入用 AES-256-GCM 加密，随机密钥由当前用户的 [DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护。密文和受保护的密钥一起写入 [Windows 凭据管理器](https://learn.microsoft.com/windows/win32/api/wincred/nf-wincred-credwritew)，目标名称以 `MaaUpdater/MirrorChyan/v1/` 开头，按安装目录、项目 ID 和 RID 区分。项目目录不存放 CDK 或签名链接。保存失败时菜单会提示，验证成功的新值仍可在本次运行中使用。
+Windows 菜单会自动保存通过验证的手动输入。每次保存都会生成新的 AES-256-GCM 密钥和随机数。恢复 CDK 需要同时取得以下两份数据。
 
-- 迁移或删除项目之前，可按 `X` 清除本项目的凭据。移动安装目录或更换 Windows 用户后需要重新配置。此方案不能防止当前 Windows 用户权限下的恶意程序读取凭据。
+| 位置 | 保存内容 |
+|---|---|
+| 项目目录 `.maa-updater/cdk.dat` | CDK 密文、随机数、认证标签和记录索引，按 Windows 用户、安装目录、项目 ID 和 RID 区分 |
+| [Windows 凭据管理器](https://learn.microsoft.com/windows/win32/api/wincred/nf-wincred-credwritew) | 格式标识和由当前用户 [DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护的 AES 密钥 |
+
+首次读取旧版主线凭据时，更新器会自动迁移，沿用 `MaaUpdater/MirrorChyan/v1/` 开头的凭据名称。更新器先写入并回读验证新密文，再替换系统凭据，确认读回新密钥后才清理旧密文。迁移未完成时，下次启动会重新检查。旧版更新器无法读取迁移后的记录。
+
+更换 CDK 时，若菜单显示「保存未确认」，已验证的新值仍可在本次运行中使用。按 `C` 可重新查询并尝试保存。
+
+- 移动或删除项目前，按 `X` 清除当前用户在本项目的系统凭据和本地密文。文件中没有其他记录时会同时删除 `cdk.dat`。重置设置、更新和回滚不会清除 CDK。
+- 移动安装目录、更换 Windows 用户或缺少任一份数据时，按 `5` 重新配置。若文件损坏，更新器会保留文件并提示错误。请勿把 `cdk.dat` 当作可独立恢复的备份。分开存储仍无法防止具有当前用户权限的恶意程序同时读取两处数据。
 - `MAA_UPDATER_MIRRORCHYAN_CDK` 临时覆盖已保存的值，也兼容旧变量 `M9A_UPDATE_ASSISTANT_MIRRORCHYAN_CDK`。环境变量和子命令输入不会自动保存。按 `X` 会同时清除会话和本项目保存的值，外部环境变量仍由调用者管理。
 
 | 接口反馈 | 处理方式 |
@@ -73,7 +83,7 @@ Windows 菜单会把通过验证的手动输入用 AES-256-GCM 加密，随机�
 
 ## 安装与恢复
 
-首次保存设置或安装时，会在项目下创建 `.maa-updater/`。预留下载、解压和备份空间。首次保留发行包之外的文件，此后通过 `manifest.json` 只移除清单内未被修改的过期文件。整包中的 `config/` 不覆盖本地配置。包内有 `MaaUpdater.exe` 时更新项目内的副本，未随包提供时保留现有副本。用 `--project` 操作其他项目不会更新外部副本。
+首次保存设置、保存或迁移 CDK、安装更新时，会在项目下创建 `.maa-updater/`。预留下载、解压和备份空间。首次保留发行包之外的文件，此后通过 `manifest.json` 只移除清单内未被修改的过期文件。整包中的 `config/` 不覆盖本地配置。包内有 `MaaUpdater.exe` 时更新项目内的副本，未随包提供时保留现有副本。用 `--project` 操作其他项目不会更新外部副本。
 
 更新前保存将被修改的文件和配置。安装失败回放快照，异常中断后下次启动优先处理 `transaction.json`。请保留 `staging/` 和 `backup/`，退出占用程序后重试。离线回滚默认保留当前配置，`--restore-config` 会恢复备份时整份配置并移除之后新增的配置文件。每次成功操作只保留操作前的一版，不能替代长期备份。
 

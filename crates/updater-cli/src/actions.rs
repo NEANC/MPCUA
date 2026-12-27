@@ -198,7 +198,7 @@ impl Session {
         }
         if r.source == Source::Mirrorchyan {
             if let Err(e) = self.checked_cdk(p, r.expires) {
-                eprintln!("本次 CDK 未保存，按 C 重新查询后可重试。{e}");
+                eprintln!("未能确认 CDK 保存成功，按 C 可重试。{e}");
             }
             if !mode.machine {
                 println!("  CDK 有效期  {}", cdk_expiry(r.expires).1)

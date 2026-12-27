@@ -343,6 +343,7 @@ fn persistent_settings() {
     );
     assert!(!dir.path().join(".maa-updater/backup").exists());
     assert!(!dir.path().join(".maa-updater/credentials.dat").exists());
+    assert!(!dir.path().join(".maa-updater/cdk.dat").exists());
     let text = run(b"R\n0\n");
     for word in ["手动指定", "更新频道      正式版", "下载线程      12"] {
         assert!(text.contains(word), "缺少 {word}");
@@ -410,6 +411,8 @@ fn cdk_input_page_preserves_current_session() {
             assert!(entry.contains(label) && home.contains(label), "{label}");
         }
         assert!(entry.contains("Delete") && entry.contains("回车"));
+        #[cfg(windows)]
+        assert!(entry.contains("cdk.dat") && entry.contains("Windows 凭据管理器"));
         assert!(home.contains(&format!("[5] {title}")));
         assert!(error.contains("请在交互终端输入 CDK"));
         assert_eq!(text.matches("正在检查更新").count(), 1);
@@ -475,15 +478,50 @@ fn remembered_cdk() {
     let dir = menu_fixture();
     let p = Project::load(dir.path()).unwrap();
     credentials::save(&p, "private-saved").unwrap();
+    let file = dir.path().join(".maa-updater/cdk.dat");
+    let original = fs::read(&file).unwrap();
     let (saved, _) = run_menu(&dir, b"r\n0\n", "");
     let (temporary, _) = run_menu(&dir, b"0\n", "private-env");
+    let retained = fs::read(&file).unwrap();
     let loaded = credentials::load(&p);
     let (cleared, _) = run_menu(&dir, b"x\n0\n", "");
     let after = credentials::load(&p);
+    let deleted = !file.exists();
     credentials::clear(&p).unwrap();
-    assert!(saved.contains("已从本机加载") && saved.contains("Windows 凭据管理器"));
+    assert!(
+        saved.contains("已从本机加载")
+            && saved.contains("本地密文")
+            && saved.contains("Windows 凭据管理器")
+    );
     assert!(temporary.contains("仅本次使用（环境变量）"));
+    assert_eq!(retained, original);
     assert_eq!(loaded.unwrap().unwrap().as_str(), "private-saved");
-    assert!(cleared.contains("已清除 CDK") && after.unwrap().is_none());
+    assert!(cleared.contains("已清除 CDK") && deleted && after.unwrap().is_none());
     assert!(!dir.path().join(".maa-updater/credentials.dat").exists());
+}
+
+/// 清除受阻时提示重试，残留密文缺少密钥也能重新清除。
+#[test]
+#[cfg(windows)]
+fn cdk_partial_clear() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use updater_core::{Project, install::credentials};
+    let dir = menu_fixture();
+    let p = Project::load(dir.path()).unwrap();
+    credentials::save(&p, "private-saved").unwrap();
+    let file = dir.path().join(".maa-updater/cdk.dat");
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&file)
+        .unwrap();
+    let (out, error) = run_menu(&dir, b"x\n0\n", "");
+    drop(held);
+    let (retried, warning) = run_menu(&dir, b"x\n0\n", "");
+    let deleted = !file.exists();
+    credentials::clear(&p).unwrap();
+    assert!(!out.contains("已清除 CDK"));
+    assert!(error.contains("清除未完成") && error.contains("按 X"));
+    assert!(warning.contains("缺少密钥") && warning.contains("按 5"));
+    assert!(retried.contains("[5] 配置 CDK") && retried.contains("已清除 CDK") && deleted);
 }

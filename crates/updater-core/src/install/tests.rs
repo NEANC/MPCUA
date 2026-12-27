@@ -48,7 +48,7 @@ use crate::package::tests::pe;
 use crate::rollback;
 
 /// 建立独立的可识别项目。
-fn fixture() -> tempfile::TempDir {
+pub(super) fn fixture() -> tempfile::TempDir {
     let d = tempfile::Builder::new()
         .prefix("安装 测试")
         .tempdir()
@@ -211,15 +211,20 @@ fn protected_cdk() {
     let p = Project::load(dir.path()).unwrap();
     let second = Project::load(other.path()).unwrap();
     let key = "private-dummy-cdk-for-local-tests";
+    let file = p.root.join(STATE).join("cdk.dat");
     assert!(credentials::load(&p).unwrap().is_none());
     credentials::clear(&p).unwrap();
+    assert!(!p.root.join(STATE).exists());
     credentials::save(&p, key).unwrap();
+    let first = fs::read(&file);
     let loaded = credentials::load(&p);
     let isolated = credentials::load(&second);
     let invalid = credentials::save(&p, &"X".repeat(3000));
+    let retained = fs::read(&file);
     let unchanged = credentials::load(&p);
     let replaced = credentials::save(&p, "private-other");
     let newer = credentials::load(&p);
+    let last = fs::read(&file);
     credentials::clear(&p).unwrap();
     assert!(credentials::load(&p).unwrap().is_none());
     assert_eq!(loaded.unwrap().unwrap().as_str(), key);
@@ -228,7 +233,54 @@ fn protected_cdk() {
     assert_eq!(unchanged.unwrap().unwrap().as_str(), key);
     replaced.unwrap();
     assert_eq!(newer.unwrap().unwrap().as_str(), "private-other");
-    assert!(!p.root.join(STATE).exists());
+    let first = first.unwrap();
+    assert!(!first.windows(key.len()).any(|w| w == key.as_bytes()));
+    assert_eq!(first, retained.unwrap());
+    assert_ne!(first, last.unwrap());
+    assert!(!file.exists());
+}
+
+/// 拒绝原子替换时，仍可读回原密文和配套密钥。
+#[test]
+#[cfg(windows)]
+fn cdk_replace_failure() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    save_settings(&p, &Settings::default()).unwrap();
+    let file = p.root.join(STATE).join("cdk.dat");
+    credentials::save(&p, "private-first").unwrap();
+    let held = File::options().read(true).share_mode(1).open(file).unwrap();
+    let replaced = credentials::save(&p, "private-later");
+    drop(held);
+    let loaded = credentials::load(&p);
+    credentials::clear(&p).unwrap();
+    assert!(replaced.is_err());
+    assert_eq!(loaded.unwrap().unwrap().as_str(), "private-first");
+}
+
+/// 共用目录的不同 RID 在升级、回滚和单独清除后仍可使用各自的凭据。
+#[test]
+#[cfg(windows)]
+fn cdk_survives_rollback() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let mut other = p.clone();
+    other.rid = Some("demo-other".into());
+    credentials::save(&p, "private-first").unwrap();
+    credentials::save(&other, "private-second").unwrap();
+    upgrade(dir.path(), 2, &|_| {}).unwrap();
+    rollback::restore(&Project::load(dir.path()).unwrap(), true).unwrap();
+    let first = credentials::load(&p);
+    credentials::clear(&p).unwrap();
+    let file = p.root.join(STATE).join("cdk.dat");
+    let kept = file.exists();
+    let second = credentials::load(&other);
+    credentials::clear(&other).unwrap();
+    assert_eq!(first.unwrap().unwrap().as_str(), "private-first");
+    assert!(kept && !file.exists());
+    assert_eq!(second.unwrap().unwrap().as_str(), "private-second");
+    assert!(rollback::info(&p.root).unwrap().is_some());
 }
 
 /// 缺省频道仍为正式版，恢复项目配置不改写更新器设置。
