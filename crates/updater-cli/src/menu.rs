@@ -379,6 +379,8 @@ fn cdk_details(p: &Project, session: &Session, next: &str) -> String {
     let storage = match session.storage {
         _ if session.key.is_empty() => "—",
         CdkStorage::Temporary => "仅本次使用（环境变量）",
+        #[cfg(windows)]
+        CdkStorage::Entered if !session.authorization_failed => "保存未确认，按 C 重试",
         CdkStorage::Entered => "本次输入未保存（原记录不变）",
         #[cfg(windows)]
         CdkStorage::Saved => "本地密文，密钥存于 Windows 凭据管理器",
@@ -400,7 +402,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
         println!("  回车后按 MirrorChyan 最新版本查询 CDK 状态。");
         #[cfg(windows)]
         println!(
-            "  验证通过后，密文保存到 .maa-updater\\cdk.dat。\n  密钥经 DPAPI 保护后存入 Windows 凭据管理器。失败时保留原凭据。"
+            "  验证通过后，密文保存到 .maa-updater\\cdk.dat。\n  密钥经 DPAPI 保护后存入 Windows 凭据管理器。验证失败时保留原凭据。"
         );
         println!("\n  支持粘贴，括号内为输入字符数。");
         println!("  按 ← / → 移动光标，按退格或 Delete 删除。");
@@ -450,7 +452,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
             println!("\n  已接收 CDK（{} 个字符）", target.key.chars().count());
         }
         if let Some(e) = save_error {
-            eprintln!("  保存失败，新 CDK 仅本次使用，按 C 重试。{e}");
+            eprintln!("  新 CDK 本次可用，但未能确认保存成功。{e}");
         } else if enter && target.authorization_failed {
             println!("  本次输入未生效，返回后保持原有 CDK 状态。");
         }
@@ -510,13 +512,15 @@ fn rollback_menu(p: &Project) -> Result<()> {
 #[test]
 #[cfg(windows)]
 fn cdk_autosave() {
+    use std::os::windows::fs::OpenOptionsExt;
     use updater_core::install::credentials;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("interface.json"),
-        r#"{"interface_version":2,"name":"demo","github":"x/p","version":"v1"}"#,
+        r#"{"interface_version":2,"name":"demo","github":"x/p","version":"v1","mirrorchyan_rid":"demo-picli","mirrorchyan_multiplatform":true}"#,
     )
     .unwrap();
+    std::fs::write(dir.path().join("MaaPiCli.exe"), b"fixture").unwrap();
     let p = Project::load(dir.path()).unwrap();
     let mut session = Session {
         key: String::from("private-env").into(),
@@ -542,6 +546,16 @@ fn cdk_autosave() {
     session.checked_cdk(&p, Some(1)).unwrap();
     assert!(session.authorization_failed);
     assert!(matches!(session.storage, CdkStorage::Entered));
+    let invalid = cdk_details(&p, &session, "\n");
+    assert_eq!(credentials::load(&p).unwrap().unwrap(), original);
+    let held = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(p.root.join(".maa-updater/cdk.dat"))
+        .unwrap();
+    assert!(session.checked_cdk(&p, until).is_err());
+    let unconfirmed = cdk_details(&p, &session, "\n");
+    drop(held);
     assert_eq!(credentials::load(&p).unwrap().unwrap(), original);
     session.checked_cdk(&p, until).unwrap();
     assert!(!session.authorization_failed);
@@ -551,6 +565,8 @@ fn cdk_autosave() {
         "private-second"
     );
     credentials::clear(&p).unwrap();
+    assert!(invalid.contains("原记录不变"));
+    assert!(unconfirmed.contains("保存未确认") && !unconfirmed.contains("原记录不变"));
 }
 
 /// 浏览 GitHub 的整页发行记录，允许直接输入标签。
