@@ -338,10 +338,19 @@ fn settings_only_lock_state() {
     assert_eq!(fs::read(file).unwrap(), b"pending");
 }
 
+/// 临时项目使用不同凭据名，但共享 Windows 用户的凭据库，串行验证写入和回读。
+#[cfg(windows)]
+pub(super) fn credential_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// 真实凭据管理器只操作临时项目的独立记录，验证跨目录隔离、替换和清除。
 #[test]
 #[cfg(windows)]
 fn protected_cdk() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let other = fixture();
     let p = Project::load(dir.path()).unwrap();
@@ -380,6 +389,7 @@ fn protected_cdk() {
 #[test]
 #[cfg(windows)]
 fn cdk_replace_failure() {
+    let _credential_guard = credential_guard();
     use std::os::windows::fs::OpenOptionsExt;
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
@@ -399,6 +409,7 @@ fn cdk_replace_failure() {
 #[test]
 #[cfg(windows)]
 fn cdk_survives_rollback() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let mut other = p.clone();
@@ -473,6 +484,7 @@ fn migrate_legacy() {
 #[cfg(windows)]
 #[test]
 fn preserves_credentials_after_rename() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     credentials::save(&p, "dummy-test-only").unwrap();
