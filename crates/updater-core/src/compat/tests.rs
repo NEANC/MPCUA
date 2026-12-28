@@ -181,6 +181,27 @@ fn conflicting_rules_are_rejected() {
     assert!(Catalog::parse(bytes).is_err());
 }
 
+/// 同一发行包和同一镜像的归属不能由 JSON 的排列顺序决定。
+#[test]
+fn overlapping_ui_routes_are_rejected() {
+    for rules in [
+        serde_json::json!({"assets":[
+            {"file":"Demo-{os}-{arch}-{tag}.zip","client":"MFAA","from":"v1","to":"v3"},
+            {"file":"Demo-win-x64-{tag}.zip","client":"MXU","from":"v2","to":"v4"}
+        ]}),
+        serde_json::json!({"mirror":[
+            {"rid":"Demo","client":"MFAA"},
+            {"rid":"Demo","client":"MXU","from":"v2","to":"v4"}
+        ]}),
+    ] {
+        let mut project = rules;
+        project["repo"] = "org/demo".into();
+        project["project"] = "Demo".into();
+        let snapshot = serde_json::json!({"schema":1,"revision":2,"expires":"2099-01-01T00:00:00Z","projects":[project]});
+        assert!(Catalog::parse(&serde_json::to_vec(&snapshot).unwrap()).is_err());
+    }
+}
+
 /// 仓库定位符必须是合法的两段式 GitHub 项目路径。
 #[test]
 fn invalid_repository_is_rejected() {

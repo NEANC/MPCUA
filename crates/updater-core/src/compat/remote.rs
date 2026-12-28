@@ -103,9 +103,20 @@ fn cache_file(root: &Path) -> Result<Option<std::path::PathBuf>> {
 
 /// 安全读取现存缓存，缺失时返回空状态。
 fn read_cache(root: &Path) -> Result<Option<Cache>> {
-    cache_file(root)?
-        .map(|path| install::read(&path))
-        .transpose()
+    cache_file(root)?.map(|path| read_record(&path)).transpose()
+}
+
+/// 对本地 JSON 也限长，额外空间只供转义字符及两站的条件请求头使用。
+fn read_record(path: &Path) -> Result<Cache> {
+    let mut bytes = Vec::new();
+    let limit = LIMIT * 2;
+    std::fs::File::open(path)
+        .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| Error::new(4, "兼容规则缓存读取失败"))?;
+    if bytes.len() > limit {
+        return Err(Error::new(4, "兼容规则缓存过大"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::new(4, "兼容规则缓存损坏"))
 }
 
 /// 只比较可信正文，忽略未签名的本地修订号声明。
@@ -190,7 +201,7 @@ impl Catalog {
             // 网络完成后再拿锁，禁止覆盖等待期间写入的更新修订。
             let mut concurrent = None;
             let _ = install::save_compat_cache(&p.root, &cache, |path| {
-                if let Ok(record) = install::read::<Cache>(path)
+                if let Ok(record) = read_record(path)
                     && let Ok(newer) = authenticate(record.envelope.as_bytes(), key)
                     && !compatible(&newer, &current)
                 {
@@ -216,13 +227,14 @@ fn fetch(
 ) -> Option<(String, Option<String>)> {
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .user_agent(concat!("MaaUpdater/", env!("CARGO_PKG_VERSION")));
-    if origin == RAW
-        && let Some(proxy) = settings.proxy.as_deref().filter(|p| !p.is_empty())
-    {
-        builder = builder.proxy(crate::provider::validate_proxy(proxy).ok()?);
-    }
+    builder = match (origin, settings.proxy.as_deref()) {
+        (RAW, None) => builder,
+        (RAW, Some(proxy)) if !proxy.is_empty() => {
+            builder.proxy(crate::provider::validate_proxy(proxy).ok()?)
+        }
+        _ => builder.no_proxy(),
+    };
     let client = builder.build().ok()?;
     let remaining = deadline.checked_duration_since(Instant::now())?;
     let mut request = client

@@ -237,3 +237,16 @@ fn damaged_cache_requires_refresh() {
     server.join().unwrap();
     assert_eq!(load(&p, RefreshMode::Offline, &[]).revision, 4);
 }
+
+/// 本地封装即使 JSON 结构正确也不能绕过读取大小上限。
+#[test]
+fn oversized_cache_is_damaged() {
+    let root = tempfile::tempdir().unwrap();
+    let p = project(root.path());
+    let cache = Cache {
+        envelope: "x".repeat(LIMIT * 3),
+        ..Default::default()
+    };
+    install::save_compat_cache(&p.root, &cache, |_| Ok(())).unwrap();
+    assert!(read_cache(&p.root).is_err());
+}

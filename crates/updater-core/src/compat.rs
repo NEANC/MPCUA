@@ -105,16 +105,17 @@ impl Catalog {
                     .any(|rule| !valid_template(&rule.file) || !valid_range(&rule.from, &rule.to))
                 || conflicting_asset_rules(&project.assets)
                 || project.mirror.as_ref().is_some_and(|rules| {
-                    rules.iter().any(|rule| {
-                        !valid_rid(&rule.rid)
-                            || !valid_client(&rule.client)
-                            || (rule.from.is_some() != rule.to.is_some())
-                            || rule
-                                .from
-                                .as_ref()
-                                .zip(rule.to.as_ref())
-                                .is_some_and(|(from, to)| !valid_range(from, to))
-                    })
+                    conflicting_mirrors(rules)
+                        || rules.iter().any(|rule| {
+                            !valid_rid(&rule.rid)
+                                || !valid_client(&rule.client)
+                                || (rule.from.is_some() != rule.to.is_some())
+                                || rule
+                                    .from
+                                    .as_ref()
+                                    .zip(rule.to.as_ref())
+                                    .is_some_and(|(from, to)| !valid_range(from, to))
+                        })
                 })
             {
                 return Err(Error::new(4, "兼容规则项目、范围或模板无效"));
@@ -170,15 +171,16 @@ impl Catalog {
             .assets
             .iter()
             .any(|rule| version_in(tag, &rule.from, &rule.to));
-        if let Some(rule) = rules
+        let mut matching = rules
             .assets
             .iter()
-            .find(|rule| rule_matches(rule, project, tag, asset))
-        {
-            if asset
-                .client
-                .as_deref()
-                .is_some_and(|client| client != rule.client)
+            .filter(|rule| rule_matches(rule, project, tag, asset));
+        if let Some(rule) = matching.next() {
+            if matching.any(|other| other.client != rule.client)
+                || asset
+                    .client
+                    .as_deref()
+                    .is_some_and(|client| client != rule.client)
             {
                 asset.reason = Some("附件客户端标记与兼容规则冲突".into());
             } else if asset.client.is_none() {
@@ -253,7 +255,9 @@ impl Catalog {
 /// 校验文件模板只含受支持占位符且没有路径分隔符。
 fn valid_template(file: &str) -> bool {
     !file.is_empty()
-        && !file.contains(['/', '\\'])
+        && file.trim() == file
+        && !file.chars().any(char::is_control)
+        && !file.contains(['/', '\\', ':'])
         && file
             .replace("{tag}", "")
             .replace("{os}", "")
@@ -281,14 +285,28 @@ fn valid_repo(repo: &str) -> bool {
         })
 }
 
+/// 同一 RID 在同一版本上不能同时授权多个客户端。
+fn conflicting_mirrors(rules: &[MirrorRule]) -> bool {
+    rules.iter().enumerate().any(|(i, a)| {
+        rules[i + 1..].iter().any(|b| {
+            a.rid == b.rid
+                && a.client != b.client
+                && match (&a.from, &a.to, &b.from, &b.to) {
+                    (Some(f), Some(t), Some(g), Some(u)) => ranges_overlap(f, t, g, u),
+                    _ => true,
+                }
+        })
+    })
+}
+
 /// 拒绝同一附件和重叠标签范围被声明给不同客户端。
 fn conflicting_asset_rules(rules: &[AssetRule]) -> bool {
     rules.iter().enumerate().any(|(index, left)| {
         rules.iter().skip(index + 1).any(|right| {
-            left.file == right.file
-                && left.client != right.client
+            left.client != right.client
                 && (left.rid.is_none() || right.rid.is_none() || left.rid == right.rid)
                 && ranges_overlap(&left.from, &left.to, &right.from, &right.to)
+                && expanded(&left.file).any(|a| expanded(&right.file).any(|b| a == b))
         })
     })
 }
@@ -365,17 +383,18 @@ fn rule_matches(rule: &AssetRule, project: &Project, tag: &str, asset: &Asset) -
             .is_none_or(|arch| arch == "x64")
 }
 
-/// 按允许的平台与架构别名展开并精确匹配原始标签。
-fn template_matches(template: &str, tag: &str, name: &str) -> bool {
-    ["windows", "win"].into_iter().any(|os| {
-        ["x86_64", "x64", "amd64"].into_iter().any(|arch| {
-            template
-                .replace("{tag}", tag)
-                .replace("{os}", os)
-                .replace("{arch}", arch)
-                == name
-        })
+/// 冲突检查和实际匹配使用同一组平台与架构别名。
+fn expanded(template: &str) -> impl Iterator<Item = String> + '_ {
+    ["windows", "win"].into_iter().flat_map(move |os| {
+        ["x86_64", "x64", "amd64"]
+            .into_iter()
+            .map(move |arch| template.replace("{os}", os).replace("{arch}", arch))
     })
+}
+
+/// 标签必须原样匹配发布记录。
+fn template_matches(template: &str, tag: &str, name: &str) -> bool {
+    expanded(template).any(|file| file.replace("{tag}", tag) == name)
 }
 
 #[cfg(test)]
