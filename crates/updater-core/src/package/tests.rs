@@ -94,7 +94,7 @@ fn wrapper_root() {
     for name in [
         "App/interface.json",
         "App/config/user.json",
-        "App/resource/task.json",
+        "App/resource/任务.json",
         "App/logs/history",
     ] {
         writer
@@ -105,8 +105,33 @@ fn wrapper_root() {
     writer.finish().unwrap();
     let dest = d.path().join("out");
     let files = extract(&zip, &dest).unwrap();
-    assert_eq!(files, ["interface.json", "resource/task.json"]);
+    assert_eq!(files, ["interface.json", "resource/任务.json"]);
 }
+
+/// 文件名解码后须原样用于路径校验、写入和增量清单匹配。
+#[test]
+fn unicode_zip_names() {
+    let d = tempfile::tempdir().unwrap();
+    let zip = d.path().join("delta.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&zip).unwrap());
+    let name = "资源/关卡 ①.json";
+    writer
+        .start_file("changes.json", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .write_all(serde_json::json!({"added": [name]}).to_string().as_bytes())
+        .unwrap();
+    writer
+        .start_file(name, SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"{}").unwrap();
+    writer.finish().unwrap();
+    let dest = d.path().join("out");
+    let changes = unpack_incremental(&zip, &dest).unwrap();
+    assert_eq!(changes.added, [name]);
+    assert_eq!(fs::read(dest.join(name)).unwrap(), b"{}");
+}
+
 /// 验证增量清单与新增、修改、删除路径及显式目录一致。
 #[test]
 fn incremental_package() {

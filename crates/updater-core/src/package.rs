@@ -240,7 +240,8 @@ fn extract_archive(
     let mut total = 0u64;
     for i in 0..archive.len() {
         let f = archive.by_index_raw(i).map_err(|_| invalid())?;
-        let name = f.name().strip_suffix('/').unwrap_or(f.name());
+        let name = f.name().map_err(|_| invalid())?;
+        let name = name.strip_suffix('/').unwrap_or(&name);
         safe_path(name)?;
         if let Some(dirs) = patch_dirs.as_mut() {
             if protected(name)
@@ -278,12 +279,12 @@ fn extract_archive(
         if f.is_dir() {
             continue;
         }
+        let name = f.name().map_err(|_| invalid())?;
         let name = if wrapped {
-            f.name().split_once('/').ok_or_else(invalid)?.1
+            name.split_once('/').ok_or_else(invalid)?.1.to_owned()
         } else {
-            f.name()
-        }
-        .to_owned();
+            name.into_owned()
+        };
         let size = f.size();
         let mut input = (&mut f).take(size.saturating_add(1));
         let count = if protected(&name) {
