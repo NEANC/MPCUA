@@ -150,6 +150,26 @@ fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// 仅在拿到项目锁后比较磁盘快照，刷新缓存不得触发旧版状态迁移。
+pub(crate) fn save_compat_cache(
+    root: &Path,
+    value: &impl Serialize,
+    check: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let (state, _lock) = acquire(root)?;
+    if state.ends_with(LEGACY) || regular(&state.join("transaction.json"))? {
+        return Err(Error::new(8, "状态目录待迁移或恢复，暂不写入兼容规则"));
+    }
+    let dir = state.join("cache");
+    if !regular(&dir)? {
+        fs::create_dir(&dir).map_err(disk)?;
+    }
+    let path = dir.join("compatibility.json");
+    regular(&path)?;
+    check(&path)?;
+    save(&path, value)
+}
+
 /// 只读加载本项目的菜单设置，不存在时不创建状态目录。
 pub fn load_settings(root: &Path) -> Result<Settings> {
     let Some(state) = state_dir(root)? else {

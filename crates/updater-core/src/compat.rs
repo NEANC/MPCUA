@@ -1,4 +1,5 @@
 //! 离线兼容快照，集中处理附件身份、规则例外和镜像范围。
+pub mod remote;
 
 use crate::{Error, Project, Result, provider::Asset, version};
 use chrono::{DateTime, Utc};
@@ -19,6 +20,7 @@ pub struct Catalog {
     pub digest: String,
     projects: Vec<ProjectRules>,
     builtin: bool,
+    pub(crate) from_cache: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,6 +131,7 @@ impl Catalog {
             digest,
             projects: snapshot.projects,
             builtin: false,
+            from_cache: false,
         })
     }
 
@@ -147,6 +150,10 @@ impl Catalog {
 
     /// 根据已识别标签或严格匹配的项目例外设置附件客户端归属。
     pub fn classify(&self, project: &Project, tag: &str, asset: &mut Asset) {
+        if self.expires <= Utc::now() {
+            asset.reason = Some("兼容规则损坏或已过期，仅可查看版本".into());
+            return;
+        }
         if asset.reason.is_some() {
             return;
         }
@@ -184,7 +191,11 @@ impl Catalog {
 
     /// 按项目身份、RID、客户端和目标版本限制镜像资格。
     pub fn mirror_route(&self, project: &Project, target: Option<&str>) -> MirrorRoute {
-        if !project.mirror_enabled || project.client.is_none() || project.rid.is_none() {
+        if self.expires <= Utc::now()
+            || !project.mirror_enabled
+            || project.client.is_none()
+            || project.rid.is_none()
+        {
             return MirrorRoute::GithubOnly;
         }
         let Some(rules) = self.project_rules(project) else {
