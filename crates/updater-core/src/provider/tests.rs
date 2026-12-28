@@ -1,4 +1,5 @@
 use super::*;
+mod mirror_rules;
 
 /// 大量 Alpha 记录挤满第一页时，Beta 检测仍应找到后续页的可用版本。
 #[test]
