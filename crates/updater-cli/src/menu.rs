@@ -4,11 +4,16 @@ use crate::{
 };
 use std::{
     io::{self, IsTerminal, Write},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::Duration,
 };
 use updater_core::{
-    Error, Project, Result, install,
+    Error, Project, Result,
+    compat::{Catalog, MirrorRoute, remote::RefreshMode},
+    install,
     provider::{Channel, Provider, Release, Settings, Source, validate_proxy},
     rollback, version,
 };
@@ -390,13 +395,29 @@ fn cdk_action(session: &Session) -> &'static str {
     }
 }
 
+/// 项目声明符合要求后，仍需在当前快照中核对 RID 和目标版本。
+fn mirror_status(p: &Project, session: &Session) -> (&'static str, bool) {
+    if !p.mirror_enabled {
+        return (p.mirror_status(), false);
+    }
+    let Some(rules) = &session.catalog else {
+        return ("正在核对兼容规则", false);
+    };
+    if rules.expires <= chrono::Utc::now() {
+        return ("兼容规则损坏或已过期，仅可查看版本", false);
+    }
+    match rules.mirror_route(p, session.target_tag.as_deref()) {
+        MirrorRoute::GithubOnly => ("兼容规则不允许当前客户端使用该镜像", false),
+        MirrorRoute::CheckVersionFirst => ("需先核对目标版本", true),
+        MirrorRoute::Allowed => (p.mirror_status(), true),
+    }
+}
+
 /// 输入页、验证结果和主菜单共用状态行，永远不包含凭据内容。
 fn cdk_details(p: &Project, session: &Session, next: &str) -> String {
-    if !p.mirror_enabled {
-        return format!(
-            "  MirrorChyan 状态    {}\n  更新来源    GitHub",
-            p.mirror_status()
-        );
+    let (mirror, enabled) = mirror_status(p, session);
+    if !enabled {
+        return format!("  MirrorChyan 状态    {mirror}");
     }
     let (status, until) = session.cdk_info();
     let storage = match session.storage {
@@ -410,15 +431,18 @@ fn cdk_details(p: &Project, session: &Session, next: &str) -> String {
     };
     format!(
         "  MirrorChyan 状态    {}{next}  CDK 状态    {status}\n  CDK 有效期  {until}\n  CDK 存储    {storage}",
-        p.mirror_status()
+        mirror
     )
 }
 
 /// 新输入在独立会话中验证，只有实际更换凭据才需要丢弃原下载链接。
 fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
-    if !p.mirror_enabled {
-        return Err(Error::new(4, p.mirror_status()));
+    let (status, enabled) = mirror_status(p, session);
+    if !enabled {
+        return Err(Error::new(4, status));
     }
+    let provider = session.provider()?;
+    provider.ensure_current(p)?;
     let mut candidate = if enter {
         page(cdk_action(session));
         println!("{}\n", cdk_details(p, session, "\n"));
@@ -441,6 +465,8 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
             key,
             storage: CdkStorage::Entered,
             settings: session.settings.clone(),
+            catalog: session.catalog.clone(),
+            target_tag: session.target_tag.clone(),
             ..Default::default()
         })
     } else {
@@ -458,9 +484,7 @@ fn cdk(p: &Project, session: &mut Session, enter: bool) -> Result<bool> {
     };
     let target = candidate.as_mut().unwrap_or(session);
     println!("  正在查询 CDK 状态...");
-    let settings = &target.settings;
-    let result =
-        Provider::new(settings).and_then(|api| api.check_cdk(p, settings.channel, &target.key));
+    let result = provider.check_cdk(p, target.settings.channel, &target.key);
     let save_error = match result {
         Ok(until) => target.checked_cdk(p, until).err(),
         Err(e) => {
@@ -560,6 +584,7 @@ fn cdk_autosave() {
     assert!(p.mirror_enabled);
     let mut session = Session {
         key: String::from("private-env").into(),
+        catalog: Some(Arc::new(Catalog::builtin())),
         ..Session::default()
     };
     let until = Some(chrono::Utc::now().timestamp() + 3600);
@@ -661,8 +686,9 @@ fn choose_version(provider: &Provider, p: &Project) -> Result<Option<Release>> {
     }
 }
 
+type CheckResult = (Result<Release>, Vec<Error>, bool, Option<Arc<Catalog>>);
 enum Latest {
-    Pending(mpsc::Receiver<(Result<Release>, Vec<Error>, bool)>),
+    Pending(mpsc::Receiver<CheckResult>),
     Ready {
         release: Release,
         cdk_status: Option<CdkStatus>,
@@ -676,28 +702,44 @@ enum Latest {
 
 impl Latest {
     /// 启动检查可授权一次，后续刷新传入空密钥避免重复签发链接。
-    fn check(p: &Project, settings: &Settings, key: &str) -> Self {
+    fn check(p: &Project, session: &mut Session, authorize: bool) -> Self {
         println!("正在检查更新...");
         let (tx, rx) = mpsc::channel();
-        let (p, s, key) = (p.clone(), settings.clone(), Zeroizing::new(key.to_owned()));
-        let had_key = !key.is_empty();
+        let (p, s) = (p.clone(), session.settings.clone());
+        let key = if authorize {
+            session.key.clone()
+        } else {
+            Zeroizing::default()
+        };
+        session.catalog = None;
+        session.target_tag = None;
         std::thread::spawn(move || {
             let mut warnings = vec![];
-            let release = Provider::new(&s).and_then(|api| {
-                api.check_for_startup(&p, s.source, s.channel, &key, &mut warnings)
-            });
-            let _ = tx.send((release, warnings, had_key));
+            let result = match Provider::for_project(&p, &s, RefreshMode::Writable) {
+                Ok(mut api) => {
+                    let (release, sent) = api.startup(&p, s.source, s.channel, &key, &mut warnings);
+                    let release = release.and_then(|mut r| {
+                        api.refresh_missing(&p, &mut r, true)?;
+                        Ok(r)
+                    });
+                    (release, warnings, sent, Some(api.catalog()))
+                }
+                Err(error) => (Err(error), warnings, false, None),
+            };
+            let _ = tx.send(result);
         });
         let mut latest = Self::Pending(rx);
-        latest.poll(Duration::from_secs(3));
+        latest.poll(Duration::from_secs(3), session);
         latest
     }
 
     /// 超时保留正在进行的请求，查看摘要时继续取同一份结果。
-    fn poll(&mut self, timeout: Duration) {
+    fn poll(&mut self, timeout: Duration, session: &mut Session) {
         let Self::Pending(rx) = self else { return };
         *self = match rx.recv_timeout(timeout) {
-            Ok((Ok(release), warnings, had_key)) => {
+            Ok((Ok(release), warnings, had_key, catalog)) => {
+                session.set_catalog(catalog);
+                session.target_tag = Some(release.tag.clone());
                 if !interactive() && release.source == Source::Github {
                     print_warnings(&warnings);
                 }
@@ -717,7 +759,8 @@ impl Latest {
                     cdk_status,
                 }
             }
-            Ok((Err(error), warnings, had_key)) => {
+            Ok((Err(error), warnings, had_key, catalog)) => {
+                session.set_catalog(catalog);
                 print_warnings(&warnings);
                 let cdk_status = (had_key && error.code != 2 && error.code != 3)
                     .then(|| CdkStatus::Failed(error.message.clone()));
@@ -790,7 +833,7 @@ fn apply_startup_cdk_status(latest: &mut Latest, session: &mut Session) {
 fn latest_status() {
     let (tx, rx) = mpsc::channel();
     let mut latest = Latest::Pending(rx);
-    latest.poll(Duration::ZERO);
+    latest.poll(Duration::ZERO, &mut Session::default());
     assert!(latest.status("v1").unwrap().contains("检查中"));
     let release = Release {
         tag: "v2".into(),
@@ -800,11 +843,11 @@ fn latest_status() {
         assets: vec![],
         expires: None,
     };
-    tx.send((Ok(release), vec![], false)).unwrap();
+    tx.send((Ok(release), vec![], false, None)).unwrap();
     drop(tx);
-    latest.poll(Duration::ZERO);
+    latest.poll(Duration::ZERO, &mut Session::default());
     assert_eq!(latest.status("v1").unwrap(), "v2（有新版本）");
-    latest.poll(Duration::ZERO);
+    latest.poll(Duration::ZERO, &mut Session::default());
     assert_eq!(latest.status("v2").unwrap(), "v2（已是最新）");
     assert_eq!(latest.status("v3").unwrap(), "v2（当前版本更高）");
 }
@@ -822,9 +865,9 @@ fn fallback_stays_in_version_status() {
         assets: vec![],
         expires: None,
     };
-    tx.send((Ok(release), vec![Error::new(4, "镜像超时")], false))
+    tx.send((Ok(release), vec![Error::new(4, "镜像超时")], false, None))
         .unwrap();
-    latest.poll(Duration::ZERO);
+    latest.poll(Duration::ZERO, &mut Session::default());
     let status = latest.status("v1").unwrap();
     assert!(status.contains("镜像超时") && status.contains("GitHub"));
     let Latest::Ready { release, .. } = &latest else {
@@ -832,7 +875,7 @@ fn fallback_stays_in_version_status() {
     };
     let package = release_package_status(release);
     assert!(package.contains("v2") && package.contains("GitHub"));
-    assert!(package.contains("没有可自动匹配的包体"));
+    assert!(package.contains("没有可自动匹配的包体，按 [9] 查看原因"));
 }
 
 /// 匿名镜像查版只报告版本，不得伪装成已经匹配下载包。
@@ -911,9 +954,9 @@ fn late_startup_cdk_status_preserves_manual_result() {
     };
     let (tx, rx) = mpsc::channel();
     let mut latest = Latest::Pending(rx);
-    tx.send((Ok(release), vec![], true)).unwrap();
+    tx.send((Ok(release), vec![], true, None)).unwrap();
     drop(tx);
-    latest.poll(Duration::ZERO);
+    latest.poll(Duration::ZERO, &mut Session::default());
 
     let mut session = Session {
         key: "test-key".to_owned().into(),
@@ -927,10 +970,10 @@ fn late_startup_cdk_status_preserves_manual_result() {
 
     let (tx, rx) = mpsc::channel();
     let mut latest = Latest::Pending(rx);
-    tx.send((Err(Error::new(11, "CDK 无效")), vec![], true))
+    tx.send((Err(Error::new(11, "CDK 无效")), vec![], true, None))
         .unwrap();
     drop(tx);
-    latest.poll(Duration::ZERO);
+    latest.poll(Duration::ZERO, &mut Session::default());
     let mut session = Session {
         key: "test-key".to_owned().into(),
         cdk: CdkStatus::Checked(Some(2_000_000_000)),
@@ -976,7 +1019,8 @@ fn choose_package(
     mirror_release: Option<&Release>,
 ) -> Result<()> {
     let tag = release.tag.as_str();
-    let provider = Provider::new(&session.settings)?;
+    let provider = session.provider()?;
+    provider.ensure_current(p)?;
     let mirror = mirror_release
         .filter(|mirror| {
             !session.authorization_failed && !session.key.is_empty() && mirror.tag == release.tag
@@ -1007,6 +1051,13 @@ fn choose_package(
             asset.name.clone(),
         )
     });
+    let unique = assets
+        .iter()
+        .filter(|a| {
+            a.client == p.client && a.architecture == p.architecture && a.checked_hash().is_ok()
+        })
+        .count()
+        == 1;
     let page_size = terminal_rows().map_or(assets.len().max(1), |rows| {
         usize::from((rows.saturating_sub(10) / 2).max(1))
     });
@@ -1036,7 +1087,7 @@ fn choose_package(
             });
             let available =
                 reason.is_none() && architecture_matches && asset.checked_hash().is_ok();
-            let needs_identity_check = asset.client.is_none() && reason.is_none();
+
             let marker = session.selection.as_ref().is_some_and(|selected| {
                 !session.selection_stale && selected.tag == tag && &selected.asset == asset
             });
@@ -1053,10 +1104,8 @@ fn choose_package(
                     "  已选"
                 } else if !available {
                     "  不可选"
-                } else if needs_identity_check {
-                    "  待核验"
-                } else if asset.client.as_deref() == p.client.as_deref() {
-                    "  推荐"
+                } else if asset.client == p.client {
+                    if unique { "  推荐" } else { "  可选" }
                 } else {
                     "  切换客户端，须确认"
                 }
@@ -1095,10 +1144,14 @@ fn choose_package(
                 }) {
                     return Err(Error::new(7, "所选包体架构与当前项目不匹配"));
                 }
+                if let Some(reason) = &selected.reason {
+                    return Err(Error::new(5, reason.clone()));
+                }
                 selected.checked_hash()?;
                 session.selection = Some(ManualSelection {
                     tag: tag.to_owned(),
                     asset: selected.clone(),
+                    catalog_digest: provider.catalog().digest.clone(),
                 });
                 session.selection_stale = false;
                 return Ok(());
@@ -1132,7 +1185,10 @@ fn release_package_status(release: &Release) -> String {
             format!("{} · MirrorChyan 匿名查版 · 尚未取得下载包", release.tag)
         }
         Err(_) if release.assets.is_empty() => {
-            format!("{} · {} · 没有可自动匹配的包体", release.tag, source_name)
+            format!(
+                "{} · {} · 没有可自动匹配的包体，按 [9] 查看原因",
+                release.tag, source_name
+            )
         }
         Err(_) if release.assets.len() > 1 => format!(
             "{} · {} · 候选包冲突，请按 [9] 选择",
@@ -1247,7 +1303,8 @@ fn update(
             "手选包体已失效，请按 [9] 重新选择或恢复自动匹配",
         ));
     }
-    let provider = Provider::new(&session.settings)?;
+    let provider = session.provider()?;
+    provider.ensure_current(p)?;
     let r = if let Some(r) = latest {
         let manually_selected = session
             .selection
@@ -1314,11 +1371,10 @@ fn update(
 /// 菜单修复始终请求当前已核实版本的 GitHub 整包。
 fn repair(p: &Project, session: &mut Session) -> Result<()> {
     let target = install::repair_project(p)?;
-    let mut settings = session.settings.clone();
-    settings.source = Source::Github;
-    let provider = Provider::new(&settings)?;
+    let provider = session.provider()?;
+    provider.ensure_current(&target)?;
     let release = provider.by_tag(&target, &target.current_version)?;
-    session.repair(&target, release, Mode::default())
+    session.repair(&target, &provider, release, Mode::default())
 }
 
 /// 菜单启动时检查一次，项目或查询条件改变后重新检查。
@@ -1355,9 +1411,9 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             }),
         }
     }
-    let mut latest = Latest::check(&p, &session.settings, &session.key);
+    let mut latest = Latest::check(&p, &mut session, true);
     loop {
-        latest.poll(Duration::ZERO);
+        latest.poll(Duration::ZERO, &mut session);
         apply_startup_cdk_status(&mut latest, &mut session);
         let s = &session.settings;
         let previous = (s.source, s.channel);
@@ -1377,8 +1433,10 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             ""
         };
         let proxy = proxy_mode(s);
-        let (cdk_action, cdk_commands) = if p.mirror_enabled {
+        let (cdk_action, cdk_commands) = if mirror_status(&p, &session).1 {
             (cdk_action(&session), "    [C] 查询 CDK    [X] 清除 CDK")
+        } else if p.mirror_enabled {
+            ("CDK 暂不可用", "    [X] 清除 CDK")
         } else {
             ("CDK 不可用", "")
         };
@@ -1431,15 +1489,27 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             return run(Project::load(&p.root)?, Default::default());
         }
         clear_screen();
+        if matches!(choice.as_str(), "u" | "2" | "5" | "c" | "9" | "f")
+            && let Some(rules) = &session.catalog
+            && rules.expires > chrono::Utc::now()
+            && session.provider()?.ensure_current(&p).is_err()
+        {
+            session.selection_stale = session.selection.is_some();
+            latest = Latest::check(&p, &mut session, false);
+            result_page("兼容规则已更新", || {
+                println!("  请核对最新版本并重新选择包体。")
+            });
+            continue;
+        }
         let mut cdk_changed = false;
         let result = match choice.as_str() {
             "1" | "u" => {
                 if latest.failed() {
                     // 重试只取版本信息，待执行更新时再申请缺失的链接。
-                    latest = Latest::check(&p, &session.settings, "");
+                    latest = Latest::check(&p, &mut session, false);
                     clear_screen();
                 } else {
-                    latest.poll(Duration::from_secs(3));
+                    latest.poll(Duration::from_secs(3), &mut session);
                 }
                 apply_startup_cdk_status(&mut latest, &mut session);
                 match &latest {
@@ -1482,9 +1552,9 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             "f" => repair(&p, &mut session),
             "9" => {
                 if latest.failed() {
-                    latest = Latest::check(&p, &session.settings, "");
+                    latest = Latest::check(&p, &mut session, false);
                 }
-                latest.poll(Duration::from_secs(3));
+                latest.poll(Duration::from_secs(3), &mut session);
                 match &latest {
                     Latest::Ready { release, .. } => choose_package(
                         &p,
@@ -1564,7 +1634,7 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
             || previous != (s.source, s.channel)
         {
             session.startup_link_failed = false;
-            latest = Latest::check(&next, s, "");
+            latest = Latest::check(&next, &mut session, false);
         }
         p = next;
     }

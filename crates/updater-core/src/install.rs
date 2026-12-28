@@ -815,7 +815,8 @@ pub fn install(
     settings: &Settings,
     notify: &(impl Fn(Event) + Sync),
 ) -> Result<()> {
-    install_with(p, tag, asset, source, settings, notify, Intent::Automatic)
+    let provider = crate::provider::Provider::new(settings)?;
+    install_with_provider(p, tag, asset, source, notify, Intent::Automatic, &provider)
 }
 
 /// 目标包和用来核实最初安装的原版包都必须独立通过校验。
@@ -839,8 +840,8 @@ fn fetch_checked(
 }
 
 /// 原版只能从当前客户端的精确标签中唯一选出。
-fn original_asset(p: &Project, settings: &Settings) -> Result<Asset> {
-    let release = crate::provider::Provider::new(settings)?.by_tag(p, &p.current_version)?;
+fn original_asset(p: &Project, provider: &crate::provider::Provider) -> Result<Asset> {
+    let release = provider.by_tag(p, &p.current_version)?;
     let original = release.select(None)?;
     original.checked_hash()?;
     Ok(original.clone())
@@ -917,6 +918,20 @@ pub fn install_with(
     notify: &(impl Fn(Event) + Sync),
     intent: Intent<'_>,
 ) -> Result<()> {
+    let provider = crate::provider::Provider::new(settings)?;
+    install_with_provider(p, tag, asset, source, notify, intent, &provider)
+}
+
+/// 按单一 Provider 快照复核所选目标和旧版原包，再进入可回滚事务。
+pub fn install_with_provider(
+    p: &Project,
+    tag: &str,
+    asset: &Asset,
+    source: Source,
+    notify: &(impl Fn(Event) + Sync),
+    mut intent: Intent<'_>,
+    provider: &crate::provider::Provider,
+) -> Result<()> {
     p.require_entry()?;
     let repair = matches!(intent, Intent::Repair);
     let store = Store::open(&p.root)?;
@@ -930,6 +945,7 @@ pub fn install_with(
     } else if current != *p {
         return Err(Error::new(8, "本地项目已变化，请重新选包"));
     }
+    provider.ensure_current(&current)?;
     let mut old = store.manifest()?;
     let keep = protected(&current, &old)?;
     let stage = store.stage();
@@ -956,8 +972,59 @@ pub fn install_with(
             "增量包的来源、客户端或起始版本已失效，请重新选包",
         ));
     }
+
+    let expected_client = asset.client.as_deref().ok_or_else(|| {
+        Error::new(
+            7,
+            if source == Source::Mirrorchyan {
+                "镜像附件尚未绑定本地客户端，禁止安装"
+            } else {
+                "GitHub 附件未能确认客户端身份，禁止安装"
+            },
+        )
+    })?;
+    if asset.architecture.as_deref() != Some("x64") {
+        return Err(Error::new(7, "发行附件未能确认 Windows x64 架构，禁止安装"));
+    }
+    let switching = Some(expected_client) != p.client.as_deref();
+    if switching
+        && (source != Source::Github
+            || asset.incremental_from.is_some()
+            || !matches!(intent, Intent::Manual(_)))
+    {
+        return Err(Error::new(7, "仅允许手动确认 GitHub 整包切换客户端"));
+    }
+    asset.checked_hash()?;
+
+    let trusted_old =
+        old.identity.as_ref().is_some_and(|id| id.matches(p)) && !old.files.is_empty();
+    let mut original = if switching && !trusted_old {
+        Some(original_asset(p, provider)?)
+    } else {
+        None
+    };
+    if switching && trusted_old {
+        require_baseline(p, &old)?;
+    }
+    if let Intent::Manual(confirm) = &mut intent {
+        confirm(&Switch {
+            from: p
+                .client
+                .clone()
+                .ok_or_else(|| Error::new(7, "当前客户端身份不明"))?,
+            to: expected_client.to_owned(),
+            original_size: original.as_ref().and_then(|a| a.size),
+            needs_original: original.is_some(),
+        })?;
+        let latest = Project::load(&p.root)?;
+        if latest != *p {
+            return Err(Error::new(8, "确认期间本地项目已变化，请重新选包"));
+        }
+        provider.ensure_current(&latest)?;
+    }
+
     notify(Event::Step(1));
-    fetch_checked(asset, source, settings, &path, notify)?;
+    fetch_checked(asset, source, provider.settings(), &path, notify)?;
     notify(Event::Step(3));
     if asset.incremental_from.is_some() {
         verify_files(&p.root, &keep)?;
@@ -983,49 +1050,20 @@ pub fn install_with(
     if source == Source::Github && !asset.repo.eq_ignore_ascii_case(&next.repo) {
         return Err(Error::new(7, "包内仓库与所选仓库不一致"));
     }
-    if asset.client.is_some() && asset.client != next.client {
+    if asset.client.as_deref() != next.client.as_deref() {
         return Err(Error::new(7, "附件标记与包内客户端不符"));
     }
-    let mut intent = intent;
-    if next.client != p.client {
-        let Intent::Manual(confirm) = &mut intent else {
-            return Err(Error::new(7, "目标包会切换客户端，请使用 [9] 选择包体"));
-        };
-        if source != Source::Github {
-            return Err(Error::new(7, "切换客户端仅接受 GitHub 整包"));
-        }
-        let original =
-            if old.identity.as_ref().is_some_and(|id| id.matches(p)) && !old.files.is_empty() {
-                require_baseline(p, &old)?;
-                None
-            } else {
-                Some(original_asset(p, settings)?)
-            };
-        confirm(&Switch {
-            from: p.client.clone().unwrap(),
-            to: next.client.clone().unwrap(),
-            original_size: original.as_ref().and_then(|a| a.size),
-            needs_original: original.is_some(),
-        })?;
-        if let Some(asset) = original {
-            old = original_manifest(p, &asset, settings, &stage, notify)?;
-        }
-    }
-    if next.client == p.client
-        && let Intent::Manual(confirm) = intent
-    {
-        confirm(&Switch {
-            from: p.client.clone().unwrap(),
-            to: next.client.clone().unwrap(),
-            original_size: None,
-            needs_original: false,
-        })?;
+    if switching && let Some(asset) = original.take() {
+        old = original_manifest(p, &asset, provider.settings(), &stage, notify)?;
     }
     verify_files(&p.root, &keep)?;
     let new = store.tree_manifest(&next, source, files)?;
     if !repair && p.client == next.client && unverified_cli(p, &old, &new)?.is_some() {
-        let original = original_asset(p, settings)?;
-        old = original_manifest(p, &original, settings, &stage, notify)?;
+        let original = match original.take() {
+            Some(asset) => asset,
+            None => original_asset(p, provider)?,
+        };
+        old = original_manifest(p, &original, provider.settings(), &stage, notify)?;
         if let Some(name) = unverified_cli(p, &old, &new)? {
             return Err(Error::new(8, format!("原包无法证明 CLI 文件归属：{name}")));
         }

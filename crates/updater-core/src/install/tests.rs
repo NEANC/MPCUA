@@ -168,6 +168,105 @@ fn failed_validation() {
     assert!(!root.join(".mpcua/transaction.json").exists());
 }
 
+/// 用户拒绝跨客户端安装时，应先于任何包体校验或请求返回。
+#[test]
+fn declined_switch_precedes_package_fetch() {
+    let dir = fixture();
+    upgrade(dir.path(), 2, &|_| {}).unwrap();
+    let p = Project::load(dir.path()).unwrap();
+    let provider = crate::provider::Provider::new(&Settings::default()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let server_requests = requests.clone();
+    let (finished, stop) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    server_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.try_recv().is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => panic!("本地监听失败：{error}"),
+            }
+        }
+    });
+    let asset = Asset {
+        repo: p.repo.clone(),
+        name: "demo-MXU-win-x64-v3.zip".into(),
+        size: Some(12),
+        sha256: Some("0".repeat(64)),
+        client: Some("MXU".into()),
+        architecture: Some("x64".into()),
+        incremental_from: None,
+        reason: None,
+        url: format!("https://{address}/package.zip"),
+        api_url: None,
+    };
+    let mut confirmed = false;
+    let bytes = std::sync::atomic::AtomicU64::new(0);
+    let result = install_with_provider(
+        &p,
+        "v3",
+        &asset,
+        Source::Github,
+        &|event| {
+            if let Event::Bytes(n) = event {
+                bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+        Intent::Manual(&mut |_| {
+            confirmed = true;
+            Err(Error::new(8, "用户拒绝"))
+        }),
+        &provider,
+    );
+    assert!(confirmed);
+    assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(result.unwrap_err().message, "用户拒绝");
+    finished.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// 未绑定客户端的镜像附件不能作为安装目标。
+#[test]
+fn unbound_mirror_is_rejected_before_package_fetch() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let provider = crate::provider::Provider::new(&Settings::default()).unwrap();
+    let asset = Asset {
+        repo: "MirrorChyan".into(),
+        name: "demo-win-x64-v2.zip".into(),
+        size: Some(12),
+        sha256: Some("0".repeat(64)),
+        client: None,
+        architecture: Some("x64".into()),
+        incremental_from: None,
+        reason: None,
+        url: "https://example.invalid/package.zip".into(),
+        api_url: None,
+    };
+    let error = install_with_provider(
+        &p,
+        "v2",
+        &asset,
+        Source::Mirrorchyan,
+        &|_| {},
+        Intent::Automatic,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(error.message, "镜像附件尚未绑定本地客户端，禁止安装");
+}
+
 /// Windows 打开文件禁止写共享时，项目保持原状。
 #[test]
 #[cfg(windows)]

@@ -1,9 +1,14 @@
 //! 菜单和一次性命令共享目标确认、授权、选包和安装流程。
 use crate::{menu, output::*};
 use serde_json::json;
-use std::io::{self, IsTerminal};
+use std::{
+    io::{self, IsTerminal},
+    sync::Arc,
+};
 use updater_core::{
-    Error, Project, Result, install,
+    Error, Project, Result,
+    compat::Catalog,
+    install,
     provider::{Asset, Provider, Release, Settings, Source},
     rollback, version,
 };
@@ -17,6 +22,8 @@ pub struct Session {
     pub cdk: CdkStatus,
     pub authorization_failed: bool,
     pub startup_link_failed: bool,
+    pub catalog: Option<Arc<Catalog>>,
+    pub target_tag: Option<String>,
     pub selection: Option<ManualSelection>,
     pub selection_stale: bool,
 }
@@ -25,6 +32,7 @@ pub struct Session {
 pub struct ManualSelection {
     pub tag: String,
     pub asset: Asset,
+    pub catalog_digest: String,
 }
 
 #[derive(Default)]
@@ -110,15 +118,18 @@ pub fn checked(
     if machine {
         let selected = r.select(None).ok();
         let reason = p.reason.clone().or_else(|| {
-            (r.source == Source::Github && selected.is_none())
-                .then(|| r.select(None).unwrap_err().message)
+            if r.source == Source::Mirrorchyan && selected.is_none() {
+                Some("MirrorChyan 仅返回版本信息，尚未取得下载包".to_owned())
+            } else {
+                r.select(None).err().map(|e| e.message)
+            }
         });
         println!(
             "{}",
             json!({
                 "status":if available{"update_available"}else{"up_to_date"},
                 "project":p.project,"current_version":p.current_version,"target_version":r.tag,
-                "channel":s.channel,"source":r.source,"asset":r.select(None).ok().map(|a|&a.name),
+                "channel":s.channel,"source":r.source,"asset":selected.map(|a|&a.name),
                 "candidates":r.assets,"client":p.client,"architecture":p.architecture,
                 "selection":selected.map(|a|json!({"name":a.name,"repo":a.repo,"client":a.client})),"reason":reason,"protected_paths":install::protected_paths(p)?,
                 "pending":install::pending(&p.root)?,"warnings":warnings,"error":null
@@ -135,6 +146,27 @@ pub fn checked(
 }
 
 impl Session {
+    /// 菜单操作始终使用查版时的规则，不用默认规则替代未完成的查询。
+    pub fn provider(&self) -> Result<Provider> {
+        let catalog = self
+            .catalog
+            .clone()
+            .ok_or_else(|| Error::new(4, "尚未取得兼容规则，请按 [1] 检查更新"))?;
+        Provider::with_catalog(&self.settings, catalog)
+    }
+
+    /// 快照摘要覆盖修订号和全部规则，任一变化都要求重选。
+    pub fn set_catalog(&mut self, catalog: Option<Arc<Catalog>>) {
+        if self.selection.as_ref().is_some_and(|s| {
+            catalog
+                .as_ref()
+                .is_none_or(|c| s.catalog_digest != c.digest)
+        }) {
+            self.selection_stale = true;
+        }
+        self.catalog = catalog;
+    }
+
     /// 只保存用户在菜单中输入并验证成功的值，失败后仍可在本次会话使用。
     pub fn checked_cdk(&mut self, project: &Project, until: Option<i64>) -> Result<()> {
         self.cdk = CdkStatus::Checked(until);
@@ -308,7 +340,15 @@ impl Session {
         }
         let progress = progress(chosen.size, mode.machine);
         let signed_mirror_link = r.source == Source::Mirrorchyan && !r.assets.is_empty();
-        if let Err(e) = install::install(p, &r.tag, chosen, r.source, &self.settings, &progress) {
+        if let Err(e) = install::install_with_provider(
+            p,
+            &r.tag,
+            chosen,
+            r.source,
+            &progress,
+            install::Intent::Automatic,
+            provider,
+        ) {
             if signed_mirror_link {
                 self.startup_link_failed = true;
             }
@@ -355,7 +395,11 @@ impl Session {
         if self.selection_stale {
             return Err(Error::new(5, "所选包体已失效，请重新选择"));
         }
-        let provider = Provider::new(&self.settings)?;
+        let provider = self.provider()?;
+        provider.ensure_current(p)?;
+        if selection.catalog_digest != provider.catalog().digest {
+            return Err(Error::new(5, "兼容规则已变化，请重新选择包体"));
+        }
         if selection.asset.repo == "MirrorChyan" {
             if self.authorization_failed
                 || self.key.is_empty()
@@ -394,22 +438,25 @@ impl Session {
             return Err(Error::new(5, "所选包体信息已变化，请重新选择"));
         }
         asset.checked_hash()?;
-        if !mode.machine {
+        let downgrade = version::newer(&p.current_version, &selection.tag)?;
+        let mut confirm = |switch: &install::Switch| {
+            let switching = switch.from != switch.to;
+            menu::page(if switching {
+                "确认切换客户端"
+            } else {
+                "确认安装"
+            });
             println!(
-                "  安装目录    {}\n  更新来源    GitHub\n  发行仓库    {}\n  发行包      {}\n  更新方式    全量更新 · {}\n  包内身份待核验，下载完成后确认实际客户端。",
+                "  安装目录      {}\n  来源          GitHub · {}\n  发行包        {}\n  下载大小      {}",
                 directory(p),
                 asset.repo,
                 asset.name,
                 download_size(asset.size)
             );
-        }
-        let mut confirm = |switch: &install::Switch| {
-            let question = if switch.from != switch.to {
-                menu::page("确认切换客户端");
-                println!(
-                    "  来源          GitHub · {}\n  发行包        {}",
-                    asset.repo, asset.name
-                );
+            if downgrade {
+                println!("  正在降级，当前配置可能不兼容旧版本。");
+            }
+            let question = if switching {
                 println!(
                     "  原客户端版本  {} {}\n  目标客户端    {} {}\n  配置兼容      请确认目标客户端支持当前配置\n  回滚范围      保留可核实的切换前安装文件\n  旧版核验包    {}",
                     switch.from,
@@ -428,22 +475,22 @@ impl Session {
                 )
             } else {
                 println!(
-                    "  客户端      {}\n  目标版本    {}\n  来源        GitHub\n  发行包      {}",
-                    switch.to, selection.tag, asset.name
+                    "  客户端        {}\n  当前版本      {}\n  目标版本      {}",
+                    switch.to, p.current_version, selection.tag
                 );
                 format!("确认安装 {} 的 {}", selection.tag, asset.name)
             };
             mode.confirm(&question)
         };
         let progress = progress(asset.size, mode.machine);
-        install::install_with(
+        install::install_with_provider(
             p,
             &selection.tag,
             asset,
             Source::Github,
-            &self.settings,
             &progress,
             install::Intent::Manual(&mut confirm),
+            &provider,
         )?;
         self.selection = None;
         let actual = Project::load(&p.root)?;
@@ -469,7 +516,13 @@ impl Session {
     }
 
     /// 修复只使用安装记录确认的原客户端和同版本 GitHub 整包。
-    pub fn repair(&mut self, p: &Project, r: Release, mode: Mode) -> Result<()> {
+    pub fn repair(
+        &mut self,
+        p: &Project,
+        provider: &Provider,
+        r: Release,
+        mode: Mode,
+    ) -> Result<()> {
         mode.authorize()?;
         p.require_entry()?;
         let asset = r.select(None)?;
@@ -490,14 +543,14 @@ impl Session {
             p.client.as_deref().unwrap_or("当前客户端")
         ))?;
         let progress = progress(asset.size, mode.machine);
-        install::install_with(
+        install::install_with_provider(
             p,
             &r.tag,
             asset,
             Source::Github,
-            &self.settings,
             &progress,
             install::Intent::Repair,
+            provider,
         )?;
         self.selection = None;
         let actual = Project::load(&p.root)?;

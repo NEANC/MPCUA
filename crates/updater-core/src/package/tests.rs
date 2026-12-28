@@ -85,6 +85,34 @@ fn validate_package() {
     }
 }
 
+/// 安装后的完整包检查必须返回可与下载前预判比对的客户端身份。
+#[test]
+fn inspect_reports_package_client() {
+    let d = tempfile::tempdir().unwrap();
+    let pi = |version: &str| {
+        format!(
+            r#"{{"interface_version":2,"name":"demo","version":"{version}","github":"x/demo"}}"#
+        )
+    };
+    fs::write(d.path().join("interface.json"), pi("v1")).unwrap();
+    fs::write(d.path().join("MaaPiCli.exe"), pe(0x8664)).unwrap();
+    fs::write(d.path().join("MaaFramework.dll"), pe(0x8664)).unwrap();
+    let project = Project::load(d.path()).unwrap();
+
+    let dest = d.path().join("stage");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("interface.json"), pi("v2")).unwrap();
+    let mut entry = pe(0x8664);
+    entry[156..158].copy_from_slice(&2u16.to_le_bytes());
+    entry.extend_from_slice(b"mxu_lib::");
+    fs::write(dest.join("MXU.exe"), entry).unwrap();
+    fs::create_dir(dest.join("maafw")).unwrap();
+    fs::write(dest.join("maafw/MaaFramework.dll"), pe(0x8664)).unwrap();
+
+    let inspected = inspect(&dest, &project, "v2").unwrap();
+    assert_eq!(inspected.client.as_deref(), Some("MXU"));
+}
+
 /// 带唯一外层目录的项目按 PI 所在层展开，保护配置和日志。
 #[test]
 fn wrapper_root() {
