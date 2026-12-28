@@ -75,8 +75,12 @@ pub fn preview(p: &Project, r: &Release) {
             }
         )
     }
-    if r.source == Source::Github && r.assets.is_empty() {
-        println!("  未找到匹配当前客户端的 Windows x64 整包")
+    if r.assets.is_empty() {
+        if r.source == Source::Mirrorchyan {
+            println!("  MirrorChyan 仅返回版本信息，尚未取得下载包")
+        } else {
+            println!("  未找到匹配当前客户端的 Windows x64 整包")
+        }
     }
     let summary = short_notes(&r.notes);
     if !summary.is_empty() {

@@ -2,13 +2,17 @@
 mod github;
 mod mirrorchyan;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-use crate::{Error, Project, Result, version};
+use crate::{
+    Error, Project, Result,
+    compat::{Catalog, MirrorRoute, remote::RefreshMode},
+    version,
+};
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -86,9 +90,12 @@ impl std::fmt::Debug for Asset {
 }
 
 impl Asset {
-    /// 允许无客户端标记的整包进入下载核验，其身份仍由安装前预检确认。
+    /// 未绑定的镜像元数据仅用于同标签摘要校验，不能直接进入安装。
     fn downloadable(&self) -> bool {
-        self.reason.is_none() && self.sha256.is_some() && valid_url(&self.url)
+        (self.client.is_some() || self.repo == "MirrorChyan")
+            && self.reason.is_none()
+            && self.sha256.is_some()
+            && valid_url(&self.url)
     }
 
     /// 开始下载前拒绝无有效摘要或非 HTTPS 的候选包。
@@ -227,7 +234,10 @@ fn fallback_error(mut error: Error, warnings: &[Error]) -> Error {
     error
 }
 
+#[derive(Clone)]
 pub struct Provider {
+    settings: Settings,
+    catalog: Arc<Catalog>,
     github_client: Client,
     mirror_client: Client,
     github: String,
@@ -236,9 +246,83 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// 在线命令按权限取得一次快照，无法查版的开发版本仅检查本地状态。
+    pub fn for_project(p: &Project, settings: &Settings, mode: RefreshMode) -> Result<Self> {
+        let mode = if version::parse(&p.current_version).is_ok() {
+            mode
+        } else {
+            RefreshMode::Offline
+        };
+        Self::with_catalog(settings, Arc::new(Catalog::load_for(p, settings, mode)?))
+    }
+
+    /// 保留检查时使用的规则，供当前菜单复用。
+    pub fn catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.catalog)
+    }
+
+    /// 新鲜缓存未涵盖该项目时再刷新一次，绝不重发镜像授权或更换标签。
+    pub fn refresh_missing(
+        &mut self,
+        p: &Project,
+        release: &mut Release,
+        writable: bool,
+    ) -> Result<()> {
+        if release.source != Source::Github
+            || !release.assets.is_empty()
+            || !self.catalog.from_cache
+            || self.catalog.covers(p)
+        {
+            return Ok(());
+        }
+        let mode = if writable {
+            RefreshMode::ForceWritable
+        } else {
+            RefreshMode::ForceReadOnly
+        };
+        let next = Catalog::load_for(p, &self.settings, mode)?;
+        if next.revision > self.catalog.revision {
+            self.catalog = Arc::new(next);
+            *release = self.by_tag(p, &release.tag)?;
+        }
+        Ok(())
+    }
+
+    /// 安装与查询共用同一组代理和下载选项。
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// 在下载前检测过期和被其他会话更新的快照，不能沿用旧的客户端确认。
+    pub fn ensure_current(&self, p: &Project) -> Result<()> {
+        let current = Catalog::load_for(
+            p,
+            &self.settings,
+            crate::compat::remote::RefreshMode::Offline,
+        )?;
+        if self.catalog.expires <= chrono::Utc::now()
+            || (current.expires <= chrono::Utc::now() && current.revision >= self.catalog.revision)
+            || current.revision > self.catalog.revision
+            || (current.revision == self.catalog.revision && current.digest != self.catalog.digest)
+        {
+            return Err(Error::new(
+                5,
+                "兼容规则已变化或过期，请重新检查版本并选择包体",
+            ));
+        }
+        Ok(())
+    }
+
     /// 生产接口固定，项目声明只能提供仓库和资源标识。
     pub fn new(settings: &Settings) -> Result<Self> {
+        Self::with_catalog(settings, Arc::new(Catalog::builtin()))
+    }
+
+    /// 同一次查询、手选、修复和旧包归属检查共用不可变的规则。
+    pub fn with_catalog(settings: &Settings, catalog: Arc<Catalog>) -> Result<Self> {
         Ok(Self {
+            settings: settings.clone(),
+            catalog,
             github_client: client(settings, Source::Github, false)?,
             mirror_client: client(settings, Source::Mirrorchyan, false)?,
             github: "https://api.github.com".into(),
@@ -256,8 +340,14 @@ impl Provider {
         warnings: &mut Vec<Error>,
     ) -> Result<Release> {
         version::parse(&p.current_version)?;
-        if source == Source::Mirrorchyan || (source == Source::Auto && p.mirror_enabled) {
+        if source == Source::Mirrorchyan
+            || (source == Source::Auto
+                && self.catalog.mirror_route(p, None) != MirrorRoute::GithubOnly)
+        {
             match self.mirror_release(p, channel, "", false) {
+                Ok(r) if self.catalog.mirror_route(p, Some(&r.tag)) != MirrorRoute::Allowed => {
+                    return self.disabled_mirror(p, &r.tag, source, warnings);
+                }
                 Ok(r) => return Ok(r),
                 Err(e) if source == Source::Auto => warnings.push(e),
                 Err(e) => return Err(e),
@@ -276,15 +366,61 @@ impl Provider {
         key: &str,
         warnings: &mut Vec<Error>,
     ) -> Result<Release> {
-        if !key.is_empty() && p.mirror_enabled && source != Source::Github {
-            version::parse(&p.current_version)?;
-            match self.mirror_release(p, channel, key, true) {
-                Ok(r) => return Ok(r),
-                Err(e) if e.code == 7 => return Err(e),
-                Err(e) => warnings.push(e),
-            }
+        self.startup(p, source, channel, key, warnings).0
+    }
+
+    /// 同一 RID 有多个历史客户端时先确定目标标签，只反馈实际发起过的 CDK 查询。
+    pub fn startup(
+        &self,
+        p: &Project,
+        source: Source,
+        channel: Channel,
+        key: &str,
+        warnings: &mut Vec<Error>,
+    ) -> (Result<Release>, bool) {
+        let route = self.catalog.mirror_route(p, None);
+        if key.is_empty() || source == Source::Github || route == MirrorRoute::GithubOnly {
+            return (self.check(p, source, channel, warnings), false);
         }
-        self.check(p, source, channel, warnings)
+        if let Err(e) = version::parse(&p.current_version) {
+            return (Err(e), false);
+        }
+        let public = if route == MirrorRoute::CheckVersionFirst {
+            match self.check(p, source, channel, warnings) {
+                Ok(r) if r.source == Source::Mirrorchyan => Some(r),
+                other => return (other, false),
+            }
+        } else {
+            None
+        };
+        let result = match self.mirror_release(p, channel, key, true) {
+            Ok(r) if public.as_ref().is_some_and(|initial| initial.tag != r.tag) => {
+                Err(Error::new(5, "授权期间目标版本已变化，请重新检查"))
+            }
+            Ok(r) => Ok(r),
+            Err(e) if e.code == 7 => Err(e),
+            Err(e) => {
+                warnings.push(e);
+                public.map_or_else(|| self.check(p, source, channel, warnings), Ok)
+            }
+        };
+        (result, true)
+    }
+
+    /// 规则禁用镜像时只允许自动模式转到同一标签，手选不得被替换。
+    fn disabled_mirror(
+        &self,
+        p: &Project,
+        tag: &str,
+        source: Source,
+        warnings: &mut Vec<Error>,
+    ) -> Result<Release> {
+        let error = Error::new(5, "目标版本的镜像资源与当前客户端不匹配");
+        if source != Source::Auto {
+            return Err(error);
+        }
+        warnings.push(error);
+        self.by_tag(p, tag)
     }
 
     /// 复用已验证授权包或为所选版本授权，增量回退沿用原标签。
@@ -298,11 +434,18 @@ impl Provider {
         warnings: &mut Vec<Error>,
     ) -> Result<Release> {
         p.require_entry()?;
+        self.ensure_current(p)?;
         if r.source == Source::Github {
+            if source == Source::Mirrorchyan {
+                return Err(Error::new(5, "指定的镜像不能改用 GitHub 包"));
+            }
             return Ok(r);
         }
         if source == Source::Github {
             return self.by_tag(p, &r.tag);
+        }
+        if self.catalog.mirror_route(p, Some(&r.tag)) != MirrorRoute::Allowed {
+            return self.disabled_mirror(p, &r.tag, source, warnings);
         }
         if !r.assets.is_empty() || !key.is_empty() {
             let expected_tag = r.tag.clone();
@@ -320,7 +463,7 @@ impl Provider {
             } else {
                 r
             };
-            if version::parse(&expected_tag)? != version::parse(&authorized.tag)? {
+            if expected_tag != authorized.tag {
                 let error = Error::new(4, "镜像授权版本发生变化，改用原标签的 GitHub 全量包");
                 if source != Source::Auto {
                     return Err(error);
@@ -425,7 +568,10 @@ impl Provider {
             let mut project = p.clone();
             project.repo = repo;
             match self.github_by_tag(&project, tag) {
-                Ok(release) => assets.extend(release.assets),
+                Ok(mut release) => {
+                    self.classify_assets(&project, &mut release);
+                    assets.extend(release.assets);
+                }
                 Err(error) if error.http_status == Some(404) => {}
                 Err(error) => return Err(error),
             }

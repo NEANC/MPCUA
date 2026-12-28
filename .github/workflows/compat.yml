@@ -1,0 +1,85 @@
+name: 发布签名兼容规则
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node --test .github/scripts/publish-compat.test.mjs
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    concurrency: compat-signing
+    runs-on: ubuntu-latest
+    environment: compat-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+      - name: 下载并记录规则分支
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags origin refs/heads/compat
+          echo "commit=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          git show FETCH_HEAD:projects.json > projects.json
+          if git cat-file -e FETCH_HEAD:v1/rules.json 2>/dev/null; then
+            git show FETCH_HEAD:v1/rules.json > current.signed.json
+            git rev-parse FETCH_HEAD:v1/rules.json > current.sha
+            echo 'previous=current.signed.json' >> "$GITHUB_OUTPUT"
+          else
+            : > current.sha
+            echo 'previous=-' >> "$GITHUB_OUTPUT"
+          fi
+      - name: 校验源规则和签名
+        run: cargo run --locked -p updater-core --example verify_compat -- --source projects.json
+      - name: 签名更高修订
+        env:
+          MPCUA_COMPAT_PRIVATE_KEY: ${{ secrets.MPCUA_COMPAT_PRIVATE_KEY }}
+          PREVIOUS: ${{ steps.source.outputs.previous }}
+        run: node .github/scripts/publish-compat.mjs sign projects.json "$PREVIOUS" crates/updater-core/src/compat/public-key.bin signed.json
+      - name: 验证发布物
+        run: cargo run --locked -p updater-core --example verify_compat -- --signed signed.json
+      - name: 确认规则源未变化并发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          git fetch --no-tags origin refs/heads/compat
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED_COMMIT"
+          sha=$(cat current.sha)
+          base64 -w 0 signed.json > content.txt
+          jq -n --rawfile content content.txt --arg sha "$sha" '{message:"chore(compat): 发布签名兼容规则",content:$content,branch:"compat"} + (if $sha == "" then {} else {sha:$sha} end)' > request.json
+          gh api --method PUT repos/${GITHUB_REPOSITORY}/contents/v1/rules.json --input request.json
+          for attempt in 1 2 3 4 5 6; do
+            if curl --fail --silent --show-error --max-time 10 https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/compat/v1/rules.json -o published.json; then
+              if cmp -s signed.json published.json && cargo run --locked -p updater-core --example verify_compat -- --signed published.json; then exit 0; fi
+            fi
+            sleep 5
+          done
+          exit 1

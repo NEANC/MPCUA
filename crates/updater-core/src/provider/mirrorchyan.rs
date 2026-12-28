@@ -51,6 +51,9 @@ impl Provider {
         if !p.mirror_enabled {
             return Err(Error::new(4, p.mirror_status()));
         }
+        if self.catalog.mirror_route(p, None) == MirrorRoute::GithubOnly {
+            return Err(Error::new(5, "当前客户端不适用此 MirrorChyan 资源"));
+        }
         let rid = p
             .rid
             .as_deref()
@@ -190,9 +193,18 @@ impl Provider {
             return Err(Error::new(11, "请先提供本次使用的 CDK"));
         }
         let latest = self.mirror_release(p, channel, "", false)?;
+        if self.catalog.mirror_route(p, Some(&latest.tag)) != MirrorRoute::Allowed {
+            return Err(Error::new(
+                5,
+                "最新版本的镜像不适用于当前客户端，未发送 CDK",
+            ));
+        }
         let data = self.mirror_get(p, channel, &latest.tag, key)?;
         // 成功的查版响应必须含有可识别的版本，过期时间本身可以缺省。
-        remote_tag(data["version_name"].as_str().unwrap_or_default())?;
+        let tag = remote_tag(data["version_name"].as_str().unwrap_or_default())?;
+        if self.catalog.mirror_route(p, Some(&tag)) != MirrorRoute::Allowed {
+            return Err(Error::new(5, "查询期间镜像适用范围发生变化，请重新检查"));
+        }
         Ok(data["cdk_expired_time"].as_i64())
     }
 }

@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "expires": "9999-12-31T23:59:59Z",
+  "projects": [
+    {
+      "repo": "melancholyFishAndWater/MaaAshArms",
+      "project": "MaaAshArms",
+      "mirror": [
+        { "rid": "MaaAshArms", "client": "MFAA", "from": "v1.0.0-beta.105", "to": "v1.0.0-beta.110" },
+        { "rid": "MaaAshArms", "client": "MXU", "from": "v1.0.0-beta.111", "to": "v1.0.0-beta.115" }
+      ],
+      "assets": [
+        {
+          "file": "MaaAshArms-win-x86_64-{tag}.zip",
+          "client": "MFAA",
+          "from": "v1.0.0-beta.101",
+          "to": "v1.0.0-beta.104"
+        },
+        {
+          "file": "MaaAshArms-win-x86_64-{tag}.zip",
+          "rid": "MaaAshArms",
+          "client": "MFAA",
+          "from": "v1.0.0-beta.105",
+          "to": "v1.0.0-beta.110"
+        },
+        {
+          "file": "MaaAshArms-win-x86_64-{tag}-MXU.zip",
+          "client": "MXU",
+          "from": "v1.0.0-beta.101",
+          "to": "v1.0.0-beta.101"
+        },
+        {
+          "file": "MaaAshArms-win-x86_64-{tag}.zip",
+          "rid": "MaaAshArms",
+          "client": "MXU",
+          "from": "v1.0.0-beta.111",
+          "to": "v1.0.0-beta.115"
+        }
+      ],
+      "deny": []
+    },
+    {
+      "repo": "MAA1999/M9A",
+      "project": "m9a",
+      "mirror": [
+        { "rid": "M9A", "client": "MFAA" },
+        { "rid": "M9A-MXU", "client": "MXU" }
+      ],
+      "assets": [],
+      "deny": []
+    },
+    {
+      "repo": "MAA1999/m9a-cli",
+      "project": "m9a",
+      "mirror": [],
+      "assets": [],
+      "deny": []
+    }
+  ]
+}

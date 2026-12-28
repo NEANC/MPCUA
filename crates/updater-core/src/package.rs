@@ -121,6 +121,9 @@ pub fn unpack(path: &Path, dest: &Path, p: &Project, tag: &str) -> Result<Vec<St
     if new.client != p.client {
         return Err(Error::new(7, "整包客户端与当前安装不符"));
     }
+    if !new.repo.eq_ignore_ascii_case(&p.repo) {
+        return Err(Error::new(7, "整包仓库与当前安装不符"));
+    }
     Ok(files)
 }
 

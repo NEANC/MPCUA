@@ -168,6 +168,145 @@ fn failed_validation() {
     assert!(!root.join(".mpcua/transaction.json").exists());
 }
 
+/// 用户拒绝跨客户端安装时，应先于任何包体校验或请求返回。
+#[test]
+fn declined_switch_precedes_package_fetch() {
+    let dir = fixture();
+    upgrade(dir.path(), 2, &|_| {}).unwrap();
+    let p = Project::load(dir.path()).unwrap();
+    let provider = crate::provider::Provider::new(&Settings::default()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let server_requests = requests.clone();
+    let (finished, stop) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    server_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.try_recv().is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => panic!("本地监听失败：{error}"),
+            }
+        }
+    });
+    let asset = Asset {
+        repo: p.repo.clone(),
+        name: "demo-MXU-win-x64-v3.zip".into(),
+        size: Some(12),
+        sha256: Some("0".repeat(64)),
+        client: Some("MXU".into()),
+        architecture: Some("x64".into()),
+        incremental_from: None,
+        reason: None,
+        url: format!("https://{address}/package.zip"),
+        api_url: None,
+    };
+    let mut confirmed = false;
+    let bytes = std::sync::atomic::AtomicU64::new(0);
+    let result = install_with_provider(
+        &p,
+        "v3",
+        &asset,
+        Source::Github,
+        &|event| {
+            if let Event::Bytes(n) = event {
+                bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+        Intent::Manual(&mut |_| {
+            confirmed = true;
+            Err(Error::new(8, "用户拒绝"))
+        }),
+        &provider,
+    );
+    assert!(confirmed);
+    assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(result.unwrap_err().message, "用户拒绝");
+    finished.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// 首次切换可查旧版元数据。用户确认期间同名附件变更时，两个 ZIP 都不能下载。
+#[test]
+fn changed_manual_asset_stops_before_both_archives() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let release = |tag: &str, client: &str, hash: &str| {
+        serde_json::json!({
+            "tag_name":tag,"assets":[{"name":format!("demo-win-x64-{tag}-{client}.zip"),"size":50,
+            "browser_download_url":"https://127.0.0.1:1/test.zip","digest":format!("sha256:{}",hash.repeat(64))}]
+        })
+    };
+    let (provider, requests) = crate::provider::tests::server(vec![
+        (200, "", release("v2", "MXU", "a")),
+        (200, "", release("v1", "PiCLI", "a")),
+        (200, "", release("v2", "MXU", "b")),
+    ]);
+    let target = provider.manual_assets(&p, "v2").unwrap().remove(0);
+    let mut count = 0;
+    let error = install_with_provider(
+        &p,
+        "v2",
+        &target,
+        Source::Github,
+        &|_| panic!("不能开始下载"),
+        Intent::Manual(&mut |switch| {
+            count += 1;
+            assert!(switch.needs_original);
+            assert_eq!(switch.original_size, Some(50));
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            Ok(())
+        }),
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(count, 1);
+    assert_eq!(error.code, 5);
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(Project::load(dir.path()).unwrap(), p);
+}
+
+/// 未绑定客户端的镜像附件不能作为安装目标。
+#[test]
+fn unbound_mirror_is_rejected_before_package_fetch() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let provider = crate::provider::Provider::new(&Settings::default()).unwrap();
+    let asset = Asset {
+        repo: "MirrorChyan".into(),
+        name: "demo-win-x64-v2.zip".into(),
+        size: Some(12),
+        sha256: Some("0".repeat(64)),
+        client: None,
+        architecture: Some("x64".into()),
+        incremental_from: None,
+        reason: None,
+        url: "https://example.invalid/package.zip".into(),
+        api_url: None,
+    };
+    let error = install_with_provider(
+        &p,
+        "v2",
+        &asset,
+        Source::Mirrorchyan,
+        &|_| {},
+        Intent::Automatic,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(error.message, "镜像附件尚未绑定本地客户端，禁止安装");
+}
+
 /// Windows 打开文件禁止写共享时，项目保持原状。
 #[test]
 #[cfg(windows)]
@@ -199,10 +338,19 @@ fn settings_only_lock_state() {
     assert_eq!(fs::read(file).unwrap(), b"pending");
 }
 
+/// 临时项目使用不同凭据名，但共享 Windows 用户的凭据库，串行验证写入和回读。
+#[cfg(windows)]
+pub(super) fn credential_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// 真实凭据管理器只操作临时项目的独立记录，验证跨目录隔离、替换和清除。
 #[test]
 #[cfg(windows)]
 fn protected_cdk() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let other = fixture();
     let p = Project::load(dir.path()).unwrap();
@@ -241,6 +389,7 @@ fn protected_cdk() {
 #[test]
 #[cfg(windows)]
 fn cdk_replace_failure() {
+    let _credential_guard = credential_guard();
     use std::os::windows::fs::OpenOptionsExt;
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
@@ -260,6 +409,7 @@ fn cdk_replace_failure() {
 #[test]
 #[cfg(windows)]
 fn cdk_survives_rollback() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let mut other = p.clone();
@@ -334,6 +484,7 @@ fn migrate_legacy() {
 #[cfg(windows)]
 #[test]
 fn preserves_credentials_after_rename() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     credentials::save(&p, "dummy-test-only").unwrap();

@@ -1,5 +1,8 @@
 use super::*;
-use crate::install::{self, tests::fixture};
+use crate::install::{
+    self,
+    tests::{credential_guard, fixture},
+};
 use std::{collections::BTreeMap, fs, os::windows::fs::OpenOptionsExt};
 
 /// 即使断言失败，也只删除这个临时项目对应的模拟凭据。
@@ -38,6 +41,7 @@ fn legacy(name: &str) -> Vec<u8> {
 /// 迁移写入被拒时保留旧记录，重试成功后 WinCred 只剩封装密钥。
 #[test]
 fn cdk_migration() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));
@@ -72,6 +76,7 @@ fn cdk_migration() {
 /// 缺少任意一侧都要报错，篡改密文不回退、不覆盖，清除可重复。
 #[test]
 fn cdk_requires_both_parts() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));
@@ -101,6 +106,7 @@ fn cdk_requires_both_parts() {
 /// 同一份双版本文件模拟切换 WinCred 前后中断，恢复时只认系统记录指定的版本。
 #[test]
 fn cdk_interrupted_switch() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));
@@ -125,6 +131,7 @@ fn cdk_interrupted_switch() {
 /// 模拟系统返回写入成功却仍读到旧值，只有真正切换密钥才可删除上一版密文。
 #[test]
 fn cdk_stale_write() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));
@@ -154,6 +161,7 @@ fn cdk_stale_write() {
 /// 本地文件不可信，损坏时仍可撤销密钥，不能误删其他用户的内容。
 #[test]
 fn cdk_damaged_file() {
+    let _credential_guard = credential_guard();
     let dir = fixture();
     let p = Project::load(dir.path()).unwrap();
     let name = TestRecord(target(&p));

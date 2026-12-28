@@ -41,17 +41,34 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 - 自动识别 MXU、MFAAvalonia、MFW-CFA、MWU 和 PiCLI 客户端，检查入口及配套运行库的 Windows PE 架构，不运行项目程序。唯一 UI 与 PiCLI 共存时优先识别 UI，并将 CLI 专属文件纳入保护。入口未知、多个 UI 冲突、架构不符或运行库证据矛盾时停止安装。
 - 标准项目使用 PI 的 `github` 仓库。官方 M9A（项目 ID 为 `m9a`，声明仓库为 `MAA1999/M9A` 或 `MAA1999/m9a-cli`）按本地客户端选择对应仓库，UI 使用 [M9A 发行仓库](https://github.com/MAA1999/M9A/releases)，纯 PiCLI 使用 [M9A PiCLI 发行仓库](https://github.com/MAA1999/m9a-cli/releases)。手动浏览可查看同一标签下两个仓库的发行包。
 - 默认 `stable`。选 `beta` 可使用正式版、Beta 和 RC，`alpha` 接受全部可识别预发布。普通检查不会自动降级。`--tag`、`--asset` 只使用 GitHub，和显式 `--source mirrorchyan` 互斥。
-- 支持 Windows x64 ZIP。GitHub 始终下载全量包。自动选包会核对包内项目 ID、版本、客户端、入口、运行库及 PE 架构。唯一无客户端标记的候选包也须通过包内身份核验。多个同等候选不会按文件名顺序或大小猜选。GitHub 优先采用资产的 `digest`，缺失时查找发布说明同一行精确对应文件名的 SHA-256。没有有效摘要的包禁止安装。
-- 在主菜单或指定版本详情按 `9`，可浏览该标签下的 GitHub 包体，包括其他客户端包体，以及本次已授权并通过核验的 MirrorChyan 包。浏览列表不会下载文件或申请新链接。输入编号后按 `U` 执行，指定版本详情用 `1` 执行。`A` 恢复自动匹配，`0` 保留原选择并返回。手选只在当前运行中有效，并绑定版本、仓库和文件名。安装前会重新确认附件信息并核验包内身份。切换客户端仅允许手动选择 GitHub 全量包，下载与预检完成后还需明确确认。拒绝确认或包体身份不符时不会安装。成功安装或回滚后恢复自动匹配。
+- 下载前先核对 Windows x64、ZIP 整包、发布标签、文件名和摘要。优先读取 GitHub 资产的 `digest`，缺失时查找发布说明同一行精确对应文件名的 SHA-256。下载完成后还会核对文件大小、SHA-256、包内项目、仓库、版本、客户端、入口、运行库与 PE 架构。不一致时终止安装。
+- GitHub 的附件元数据没有 RID。更新器用 PI 声明的仓库和项目 ID 定位规则，需要 RID 时逐字核对本地值，再从附件名的完整标记判断客户端。`MFA`、`MFAA` 和 `MFAAvalonia` 都表示 MFAA，项目名中的 `MyMXUTool` 不会被当作 MXU。没有标记的包必须命中明确的项目规则，即使该版本仅有一个 ZIP 也不会试下载。
+- 只有唯一匹配当前客户端的包可自动安装。按 `9` 查看同标签的 GitHub 包体和已核验的镜像授权包。列表显示推荐、可选、切换客户端或不可选的原因。浏览不会下载 ZIP，也不会申请新链接。输入编号后按主菜单 `U` 执行，指定版本详情用 `1` 执行。`A` 恢复自动匹配，`0` 保留原选择并返回。
+- 手选只在当前运行中有效，绑定规则摘要、版本、来源、仓库、文件名、客户端、架构和 SHA-256。安装前发现信息变化会要求重选。只有在菜单里手选 GitHub 全量包才能切换客户端。确认页会列出新旧客户端、版本、下载大小、可能需要的旧版核验包和配置风险。取消时两个包都不会下载。成功安装或回滚后恢复自动匹配。
 - GitHub 默认使用 4 个下载线程，可设置 `-t 1` 至 `-t 32`。服务器不支持分段时使用完整响应。发布页连接失败时通过 [GitHub 资产接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 请求同一资产，继续核对原 SHA-256。GitHub 查询及下载默认跟随系统环境。`--proxy http://127.0.0.1:7890` 或 `--proxy socks5://127.0.0.1:10809` 可手动指定无凭据的代理地址。`--no-proxy` 禁用 GitHub 代理。代理设置不影响 MirrorChyan。
+
+## 在线兼容规则
+
+内置基线见 [builtin.json](crates/updater-core/src/compat/builtin.json)。例如 MaaAshArms 的 `beta.110` 与 `beta.111` 使用同一 RID 和文件名格式，前者归属 MFAA，后者归属 MXU。自动更新不能跨越这个客户端分界。只有手选并确认才允许切换。早期无 RID 的版本单独按标签处理，未核实的新版不会沿用旧版例外。
+
+菜单和在线命令优先访问 GitHub Raw，失败后尝试 jsDelivr。Raw 沿用 GitHub 代理，备用站直连。请求只含固定规则路径和条件请求头，不传项目路径、RID 或 CDK。每次刷新最多约 3 秒，签名文件上限 512 KiB。`info`、回滚和中断恢复不请求规则。`check`、`versions`、`cdk check` 不写入或迁移本地状态。
+
+菜单及安装命令将已验签的完整快照缓存到 `.mpcua/cache/compatibility.json`，一般复用 6 小时，临近到期会提前刷新。查版遇到缓存未收录的项目且未匹配到包时可再刷新一次。首次离线使用内置规则。已知更高修订过期或缓存损坏时，仍可查看版本，取得有效规则前会暂停下载。请保留缓存，删除它会丢失该目录已见的最高修订。
+
+### 维护与发布
+
+1. 首次上线前，在 GitHub 建立独立的 `compat` 分支，复制内置基线为分支根目录的 `projects.json`。在受保护的 `compat-signing` 环境中只允许受信的 `master` 发布。将与 [内置公钥](crates/updater-core/src/compat/public-key.bin) 匹配的 Ed25519 私钥以 PKCS#8 DER 的标准 Base64 存入环境密钥 `MPCUA_COMPAT_PRIVATE_KEY`。私钥与 CDK 无关，禁止入库。自建版本需先生成自己的密钥对并把 32 字节原始公钥编入程序。
+2. 每次维护完整快照，递增 `revision`，为 `expires` 设置未来的 UTC 到期时间。使用 `repo` 与 `project` 定位项目。`assets` 只接受已支持的客户端、完整文件名模板和闭区间 `from` / `to`，可选 `rid`。模板支持 `{tag}`、`{os}` 和 `{arch}`。单标签的两个端点须与原始标签一致。版本存在适用的文件名限制时，仅允许列表内的附件。`deny` 优先于允许项。`mirror` 省略时沿用项目接入条件，空列表关闭镜像，非空列表按 RID、客户端和可选版本区间限制。
+3. 从受信主线运行 `cargo run --locked -p updater-core --example verify_compat -- --source projects.json` 核对格式。提交规则后，从 `master` 手动运行 [发布签名兼容规则](.github/workflows/compat.yml)。工作流读取固定提交的纯 JSON，检查修订、到期时间和签名，将签名封装写入 `compat` 分支的 `v1/rules.json`，再核对 Raw 返回的文件。第一次上线先验证远端签名文件，再发布包含对应公钥的更新器。
+4. 续签、撤销或恢复旧规则都要发布更高修订。撤销时可用 `deny` 明确禁用附件。禁止同修订改内容。仅新增项目例外无需重新发布 EXE。新增客户端、识别方法或安装协议仍需修改程序。
 
 ## MirrorChyan 与 GitHub
 
 标准项目按 `interface.json` 提供的 `mirrorchyan_rid` 和 `mirrorchyan_multiplatform` 查询，不根据客户端名拼接 RID。官方 M9A 的纯 PiCLI 版本使用 GitHub 专用仓库。
 
-主菜单的「MirrorChyan 状态」显示项目是否满足本地接入条件。「可用」只说明入口、RID 和平台声明匹配。网络查询结果见「最新版本」，凭据验证结果见「CDK 状态」。
+主菜单的「MirrorChyan 状态」综合本地入口、RID、平台声明和当前兼容规则判断。「可用」只说明项目符合接入条件。网络查询结果见「最新版本」，凭据验证结果见「CDK 状态」。规则禁用镜像时不会删除已有 CDK，仍可按 `X` 清除。
 
-- 菜单启动时，有 CDK 就携带本地版本和 CDK 查询一次，无 CDK 则匿名查询。授权请求失败后，先匿名重查镜像，再按需回退 GitHub。未启用镜像的项目直接查询 GitHub。命令行 `check` 始终匿名。
+- 普通项目启动时，有 CDK 就携带本地版本和 CDK 查询一次，无 CDK 则匿名查询。按版本区分客户端的 RID 先匿名查询目标版本，确认当前客户端适用后才发送 CDK。授权失败时优先复用或重查匿名结果，再按需回退 GitHub。未接入镜像、规则明确禁用该客户端时直接查询 GitHub。命令行 `check` 始终匿名。
 - 首次使用镜像整包时，更新器通过同版本唯一匹配的 GitHub 资产摘要核对包体身份。无法核实时，自动模式回退同版本 GitHub。显式指定 MirrorChyan 时停止。下载地址和摘要须来自同一来源，完整性校验失败立即停止。
 - 自动模式没有可用 CDK 或授权失败时，按已选标签匹配 GitHub 全量包。显式指定来源时直接报告错误。镜像下载仅使用一个连接。详见 [MirrorChyan 接入文档](https://github.com/MirrorChyan/docs/blob/main/Integration.md)。
 

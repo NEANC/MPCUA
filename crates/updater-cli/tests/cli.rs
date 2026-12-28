@@ -262,6 +262,20 @@ fn menu_fixture() -> tempfile::TempDir {
     dir
 }
 
+/// 规则损坏时仍可查看菜单和清除 CDK，不能误报凭据无效。
+#[test]
+fn disabled_rules_keep_cdk_management() {
+    let dir = menu_fixture();
+    let state = dir.path().join(".mpcua");
+    fs::create_dir_all(state.join("cache")).unwrap();
+    fs::write(state.join("v3.lock"), b"").unwrap();
+    fs::write(state.join("cache/compatibility.json"), b"{}").unwrap();
+    let (text, err) = run_menu(&dir, b"0\n", "private-stale");
+    assert!(text.contains("兼容规则") && text.contains("[X] 清除 CDK"));
+    assert!(!text.contains("更换 CDK") && !text.contains("CDK 无效"));
+    assert!(!text.contains("private-stale") && !err.contains("private-stale"));
+}
+
 /// 启动独立菜单进程，只使用测试指定的环境变量，绝不继承真实 CDK。
 fn run_menu(dir: &tempfile::TempDir, keys: &[u8], key: &str) -> (String, String) {
     use std::{io::Write, process::Stdio};

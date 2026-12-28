@@ -11,7 +11,9 @@ use output::*;
 use serde_json::json;
 use std::{env, process::ExitCode};
 use updater_core::{
-    Error, Project, Result, install,
+    Error, Project, Result,
+    compat::remote::RefreshMode,
+    install,
     provider::{Channel, Provider, Source},
     rollback, version,
 };
@@ -79,7 +81,9 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
         Some(Command::Check(query)) => {
             let s = query.settings()?;
             let mut warnings = vec![];
-            let r = Provider::new(&s)?.check(&p, s.source, s.channel, &mut warnings)?;
+            let mut provider = Provider::for_project(&p, &s, RefreshMode::ReadOnly)?;
+            let mut r = provider.check(&p, s.source, s.channel, &mut warnings)?;
+            provider.refresh_missing(&p, &mut r, false)?;
             return Ok(if checked(&p, &s, &r, &warnings, machine)? {
                 10
             } else {
@@ -125,9 +129,9 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
                 p
             };
             p.require_entry()?;
-            let provider = Provider::new(&s)?;
+            let mut provider = Provider::for_project(&p, &s, RefreshMode::Writable)?;
             let mut warnings = vec![];
-            let release = if repair {
+            let mut release = if repair {
                 provider.by_tag(&p, &p.current_version)?
             } else if let Some(tag) = tag {
                 provider.by_tag(&p, &tag)?
@@ -139,6 +143,7 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
                 }
                 r
             };
+            provider.refresh_missing(&p, &mut release, true)?;
             if !machine {
                 preview(&p, &release)
             }
@@ -148,13 +153,14 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
                 ..Default::default()
             };
             if repair {
-                session.repair(&p, release, mode)?;
+                session.repair(&p, &provider, release, mode)?;
             } else {
                 session.install(&p, &provider, release, mode, asset.as_deref(), warnings)?;
             }
         }
         Some(Command::Versions { net, page }) => {
-            let rows = Provider::new(&net.settings()?)?.versions(&p, page)?;
+            let rows = Provider::for_project(&p, &net.settings()?, RefreshMode::ReadOnly)?
+                .versions(&p, page)?;
             if machine {
                 println!(
                     "{}",
@@ -167,11 +173,12 @@ fn run(args: Args, mut key: Zeroizing<String>) -> Result<u8> {
             }
         }
         Some(Command::Cdk(Cdk::Check { net, yes })) => {
-            let provider = Provider::new(&net.settings()?)?;
+            let settings = net.settings()?;
             Mode::command(machine, yes).confirm("查询可能消耗一次当日下载额度，继续吗")?;
             if key.is_empty() && !machine && !yes {
                 key = menu::read_key()?
             }
+            let provider = Provider::for_project(&p, &settings, RefreshMode::ReadOnly)?;
             let until = provider.check_cdk(&p, Channel::Stable, &key)?;
             let (status, detail) = cdk_expiry(until);
             if until.is_some_and(|t| t > 0 && t <= chrono::Utc::now().timestamp()) {
