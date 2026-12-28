@@ -1,5 +1,6 @@
 //! MaaUpdater 项目更新核心。
 use serde::Serialize;
+pub mod compat;
 pub mod download;
 pub mod install;
 pub mod package;
