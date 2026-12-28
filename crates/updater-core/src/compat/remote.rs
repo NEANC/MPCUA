@@ -59,11 +59,6 @@ fn authenticate(bytes: &[u8], key: &VerifyingKey) -> Result<Catalog> {
     Catalog::parse(&payload)
 }
 
-/// 仅供发布时比较旧修订，不能用来为下载授权。
-pub fn verify_history(envelope: &[u8]) -> Result<Catalog> {
-    authenticate(envelope, &production_key()?)
-}
-
 /// 验证签名、正文和有效期。
 fn verify(envelope: &[u8], key: &VerifyingKey, now: DateTime<Utc>) -> Result<Catalog> {
     let catalog = authenticate(envelope, key)?;

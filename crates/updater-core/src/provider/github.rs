@@ -242,6 +242,13 @@ impl Provider {
             if asset.reason.is_none() && asset.client.is_none() {
                 asset.reason = Some("无法确定目标客户端，请更新兼容规则".into());
             }
+            if asset.reason.is_none()
+                && p.adapted
+                && (asset.client.as_deref() == Some("PiCLI"))
+                    != asset.repo.eq_ignore_ascii_case("MAA1999/m9a-cli")
+            {
+                asset.reason = Some("客户端与 M9A 发行仓库不匹配".into());
+            }
         }
     }
 
@@ -254,6 +261,23 @@ impl Provider {
                 && asset.client.is_some()
                 && asset.client == p.client
         });
+        // 保留全都缺少摘要时的校验错误，避免坏附件挤掉唯一可安装的包。
+        if release.assets.iter().any(Asset::downloadable) {
+            release.assets.retain(Asset::downloadable);
+        }
+    }
+
+    /// 确认后只回查所选仓库，不受另一分仓状态影响，也不自动替换同名附件。
+    pub(crate) fn verify_selection(&self, p: &Project, tag: &str, asset: &Asset) -> Result<()> {
+        let mut project = p.clone();
+        project.repo = asset.repo.clone();
+        let mut release = self.github_by_tag(&project, tag)?;
+        self.classify_assets(&project, &mut release);
+        let mut found = release.assets.iter().filter(|a| a.name == asset.name);
+        if release.tag != tag || found.next() != Some(asset) || found.next().is_some() {
+            return Err(Error::new(5, "所选包体信息已变化或不唯一，请重新选择"));
+        }
+        Ok(())
     }
 
     /// 仅重试网络错误和临时状态，服务端消息不进入日志。

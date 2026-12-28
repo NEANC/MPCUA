@@ -89,7 +89,9 @@ use std::{
 };
 
 /// 在本地模拟双源，保留请求行用于断言授权次数及目标标签。
-fn server(replies: Vec<(u16, &'static str, Value)>) -> (Provider, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn server(
+    replies: Vec<(u16, &'static str, Value)>,
+) -> (Provider, Arc<Mutex<Vec<String>>>) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", socket.local_addr().unwrap());
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -429,11 +431,56 @@ fn channel_and_assets() {
         .unwrap();
     assert_eq!(sent.lock().unwrap().len(), 2);
     assert_eq!(r.tag, "v2-rc.2");
-    assert_eq!(r.assets.len(), 2);
-    assert_eq!(r.select(None).unwrap_err().code, 5);
+    assert_eq!(r.assets.len(), 1);
+    assert_eq!(r.select(None).unwrap().name, names[0]);
     assert!(r.select(Some(names[0])).unwrap().sha256.is_some());
     assert_eq!(r.select(Some(names[1])).unwrap_err().code, 5);
     assert_eq!(r.select(Some(names[2])).unwrap_err().code, 5);
+}
+
+/// 同名的官方仓库也必须按客户端分仓，摘要缺失的附件不占用有效候选名额。
+#[test]
+fn eligible_assets_respect_repository_and_digest() {
+    let mut p = demo();
+    p.project = "m9a".into();
+    p.adapted = true;
+    p.declared_repo = "MAA1999/M9A".into();
+    p.repo = "MAA1999/m9a-cli".into();
+    let good = json!({"name":"M9A-win-x64-v2-PiCLI.zip","browser_download_url":"https://github.com/demo","digest":format!("sha256:{}","a".repeat(64))});
+    let mut other = good.clone();
+    other["name"] = "M9A-win-x64-v2-MXU.zip".into();
+    let mut missing = good.clone();
+    missing["name"] = "M9A-win-x64-v2-MaaPiCli.zip".into();
+    missing["digest"] = Value::Null;
+    let (api, _) = server(vec![
+        (200, "", json!({"tag_name":"v2","assets":[good]})),
+        (200, "", json!({"tag_name":"v2","assets":[other]})),
+        (200, "", json!({"tag_name":"v2","assets":[good,missing]})),
+    ]);
+    assert!(
+        api.manual_assets(&p, "v2")
+            .unwrap()
+            .iter()
+            .all(|a| a.reason.is_some())
+    );
+    assert_eq!(
+        api.by_tag(&p, "v2").unwrap().select(None).unwrap().name,
+        good["name"]
+    );
+}
+
+/// 同一客户端的两个有效包仍然要求精确选择。
+#[test]
+fn several_eligible_assets_need_a_choice() {
+    let names = [
+        "Demo-win-x64-v2-PiCLI.zip",
+        "Demo-windows-amd64-v2-MaaPiCli.zip",
+    ];
+    let assets=names.map(|name| json!({"name":name,"browser_download_url":"https://github.com/demo","digest":format!("sha256:{}","a".repeat(64))}));
+    let (api, _) = server(vec![(200, "", json!({"tag_name":"v2","assets":assets}))]);
+    let r = api.by_tag(&demo(), "v2").unwrap();
+    assert_eq!(r.select(None).unwrap_err().code, 5);
+    assert_eq!(r.select(Some(names[1])).unwrap().name, names[1]);
 }
 
 /// 授权包不完整时不得回退，更不能输出签名下载链接。

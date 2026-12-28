@@ -236,6 +236,46 @@ fn declined_switch_precedes_package_fetch() {
     assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+/// 首次切换可查旧版元数据。用户确认期间同名附件变更时，两个 ZIP 都不能下载。
+#[test]
+fn changed_manual_asset_stops_before_both_archives() {
+    let dir = fixture();
+    let p = Project::load(dir.path()).unwrap();
+    let release = |tag: &str, client: &str, hash: &str| {
+        serde_json::json!({
+            "tag_name":tag,"assets":[{"name":format!("demo-win-x64-{tag}-{client}.zip"),"size":50,
+            "browser_download_url":"https://127.0.0.1:1/test.zip","digest":format!("sha256:{}",hash.repeat(64))}]
+        })
+    };
+    let (provider, requests) = crate::provider::tests::server(vec![
+        (200, "", release("v2", "MXU", "a")),
+        (200, "", release("v1", "PiCLI", "a")),
+        (200, "", release("v2", "MXU", "b")),
+    ]);
+    let target = provider.manual_assets(&p, "v2").unwrap().remove(0);
+    let mut count = 0;
+    let error = install_with_provider(
+        &p,
+        "v2",
+        &target,
+        Source::Github,
+        &|_| panic!("不能开始下载"),
+        Intent::Manual(&mut |switch| {
+            count += 1;
+            assert!(switch.needs_original);
+            assert_eq!(switch.original_size, Some(50));
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            Ok(())
+        }),
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(count, 1);
+    assert_eq!(error.code, 5);
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(Project::load(dir.path()).unwrap(), p);
+}
+
 /// 未绑定客户端的镜像附件不能作为安装目标。
 #[test]
 fn unbound_mirror_is_rejected_before_package_fetch() {

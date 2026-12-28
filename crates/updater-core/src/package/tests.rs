@@ -81,6 +81,11 @@ fn validate_package() {
         drop(writer.finish().unwrap());
         let dest = d.path().join("stage");
         assert_eq!(unpack(&path, &dest, &project, "v2.0").is_ok(), ok);
+        if ok {
+            let mut other = project.clone();
+            other.repo = "other/demo".into();
+            assert!(unpack(&path, &d.path().join("wrong-repo"), &other, "v2.0").is_err());
+        }
         assert!(!dest.join("config/keep.txt").exists());
     }
 }

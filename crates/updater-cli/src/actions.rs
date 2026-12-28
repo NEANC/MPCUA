@@ -424,19 +424,7 @@ impl Session {
             };
             return self.install(p, &provider, r, mode, None, vec![]);
         }
-        let refreshed = provider
-            .manual_assets(p, &selection.tag)?
-            .into_iter()
-            .filter(|asset| {
-                asset.repo == selection.asset.repo && asset.name == selection.asset.name
-            })
-            .collect::<Vec<_>>();
-        let [asset] = refreshed.as_slice() else {
-            return Err(Error::new(5, "所选包体已失效或名称不唯一，请重新选择"));
-        };
-        if asset != &selection.asset {
-            return Err(Error::new(5, "所选包体信息已变化，请重新选择"));
-        }
+        let asset = &selection.asset;
         asset.checked_hash()?;
         let downgrade = version::newer(&p.current_version, &selection.tag)?;
         let mut confirm = |switch: &install::Switch| {

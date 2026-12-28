@@ -1491,14 +1491,19 @@ pub fn run(mut p: Project, key: Zeroizing<String>) -> Result<()> {
         clear_screen();
         if matches!(choice.as_str(), "u" | "2" | "5" | "c" | "9" | "f")
             && let Some(rules) = &session.catalog
-            && rules.expires > chrono::Utc::now()
             && session.provider()?.ensure_current(&p).is_err()
         {
+            let expired = rules.expires <= chrono::Utc::now();
             session.selection_stale = session.selection.is_some();
             latest = Latest::check(&p, &mut session, false);
-            result_page("兼容规则已更新", || {
-                println!("  请核对最新版本并重新选择包体。")
-            });
+            result_page(
+                if expired {
+                    "兼容规则已过期或损坏"
+                } else {
+                    "兼容规则已更新"
+                },
+                || println!("  已重新查版，请核对规则状态后重新选择包体。"),
+            );
             continue;
         }
         let mut cdk_changed = false;

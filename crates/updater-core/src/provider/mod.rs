@@ -2,7 +2,7 @@
 mod github;
 mod mirrorchyan;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::{
     Error, Project, Result,

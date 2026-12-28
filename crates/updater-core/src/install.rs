@@ -998,7 +998,7 @@ pub fn install_with_provider(
 
     let trusted_old =
         old.identity.as_ref().is_some_and(|id| id.matches(p)) && !old.files.is_empty();
-    let mut original = if switching && !trusted_old {
+    let original = if switching && !trusted_old {
         Some(original_asset(p, provider)?)
     } else {
         None
@@ -1016,6 +1016,9 @@ pub fn install_with_provider(
             original_size: original.as_ref().and_then(|a| a.size),
             needs_original: original.is_some(),
         })?;
+        if source == Source::Github {
+            provider.verify_selection(p, tag, asset)?;
+        }
         let latest = Project::load(&p.root)?;
         if latest != *p {
             return Err(Error::new(8, "确认期间本地项目已变化，请重新选包"));
@@ -1053,16 +1056,13 @@ pub fn install_with_provider(
     if asset.client.as_deref() != next.client.as_deref() {
         return Err(Error::new(7, "附件标记与包内客户端不符"));
     }
-    if switching && let Some(asset) = original.take() {
+    if let Some(asset) = original {
         old = original_manifest(p, &asset, provider.settings(), &stage, notify)?;
     }
     verify_files(&p.root, &keep)?;
     let new = store.tree_manifest(&next, source, files)?;
     if !repair && p.client == next.client && unverified_cli(p, &old, &new)?.is_some() {
-        let original = match original.take() {
-            Some(asset) => asset,
-            None => original_asset(p, provider)?,
-        };
+        let original = original_asset(p, provider)?;
         old = original_manifest(p, &original, provider.settings(), &stage, notify)?;
         if let Some(name) = unverified_cli(p, &old, &new)? {
             return Err(Error::new(8, format!("原包无法证明 CLI 文件归属：{name}")));
