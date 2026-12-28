@@ -214,12 +214,12 @@ fn manual_assets_lists_both_m9a_repositories() {
         Some("当前仅支持 Windows x64 整包")
     );
     assert_eq!(found[4].client, None);
-    assert!(found[4].reason.is_none());
+    assert!(found[4].reason.is_some());
     assert_eq!(found[5].client, None);
     assert_eq!(found[5].reason.as_deref(), Some("文件名包含多个客户端标记"));
     assert_eq!(found[6].reason.as_deref(), Some("文件名包含多个平台标记"));
     assert_eq!(found[7].reason.as_deref(), Some("文件名包含多个架构标记"));
-    assert!(found[4].checked_hash().is_ok());
+    assert!(found[4].checked_hash().is_err());
     assert!(found.iter().all(|asset| asset.incremental_from.is_none()));
 }
 
@@ -267,7 +267,7 @@ fn mirror_full_requires_same_tag_github_hash() {
     );
 }
 
-/// 唯一无标记包可进入预检，并列其他客户端包时自动选包停止。
+/// 无标记的附件即使是唯一候选，也不能通过精确名称绕过客户端检查。
 #[test]
 fn unmarked_asset_selection_requires_no_client_conflict() {
     let make = |name: &str| json!({"name":name,"browser_download_url":format!("https://github.com/{name}"),"digest":format!("sha256:{}", "a".repeat(64))});
@@ -277,7 +277,14 @@ fn unmarked_asset_selection_requires_no_client_conflict() {
         json!({"tag_name":"v2","assets":[make("Demo-win-x64-v2.zip")]}),
     )]);
     let release = api.by_tag(&demo(), "v2").unwrap();
-    assert!(release.select(None).unwrap().checked_hash().is_ok());
+    assert_eq!(release.select(None).unwrap_err().code, 5);
+    assert_eq!(
+        release
+            .select(Some("Demo-win-x64-v2.zip"))
+            .unwrap_err()
+            .code,
+        5
+    );
 
     let (api, _) = server(vec![(
         200,
@@ -285,7 +292,34 @@ fn unmarked_asset_selection_requires_no_client_conflict() {
         json!({"tag_name":"v2","assets":[make("Demo-win-x64-v2.zip"),make("Demo-win-x64-v2-MXU.zip")]}),
     )]);
     let release = api.by_tag(&demo(), "v2").unwrap();
-    assert_eq!(release.select(None).unwrap_err().code, 7);
+    assert_eq!(release.select(None).unwrap_err().code, 5);
+}
+
+/// 同 UI 标记与平台一致才可选，不依赖 API 顺序、文件大小和客户端名子串。
+#[test]
+fn same_assets_in_reverse_order() {
+    let mut p = demo();
+    p.client = Some("MFAA".into());
+    p.rid = None;
+    p.mirror_enabled = false;
+    for suffix in ["MFAA", "MFA", "MFAAvalonia"] {
+        let name = format!("Demo-win-x86_64-{suffix}-v2.zip");
+        let mut rows = vec![
+            ("Demo-win-x64-v2-MXU.zip", 500),
+            ("Demo-win-x64-v2.zip", 400),
+            ("MyMXUTool-win-amd64-v2.zip", 300),
+            ("Demo-win-arm64-v2-MFAA.zip", 200),
+            (&name, 10)
+        ].into_iter().map(|(n,size)|json!({"name":n,"size":size,"browser_download_url":"https://github.com/file","digest":format!("sha256:{}","a".repeat(64))})).collect::<Vec<_>>();
+        for _ in 0..2 {
+            let (api, requests) = server(vec![(200, "", json!({"tag_name":"v2","assets":rows}))]);
+            let r = api.by_tag(&p, "v2").unwrap();
+            assert_eq!(r.select(None).unwrap().name, name);
+            assert!(r.select(Some("Demo-win-x64-v2-MXU.zip")).is_err());
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            rows.reverse();
+        }
+    }
 }
 
 /// 免 CDK 检测和授权只各发一次，失败后锁定原标签。
@@ -881,7 +915,7 @@ fn cdk_rejects_missing_version() {
 /// 同一客户端的 ARM64 和 Linux 资产不得挤掉唯一可用的 Windows x64 整包。
 #[test]
 fn same_client_other_platforms() {
-    for suffix in ["-PiCLI", ""] {
+    for suffix in ["-PiCLI", "-MaaPiCli"] {
         let rows=["win-x86_64","win-aarch64","linux-x64"].map(|os|json!({"name":format!("Demo-{os}-v2{suffix}.zip"),"browser_download_url":"https://github.com/file","digest":format!("sha256:{}","f".repeat(64))}));
         let (api, _) = server(vec![(200, "", json!({"tag_name":"v2","assets":rows}))]);
         let r = api.by_tag(&demo(), "v2").unwrap();

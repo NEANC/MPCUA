@@ -4,11 +4,15 @@ mod mirrorchyan;
 #[cfg(test)]
 mod tests;
 
-use crate::{Error, Project, Result, version};
+use crate::{
+    Error, Project, Result,
+    compat::{Catalog, remote::RefreshMode},
+    version,
+};
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -86,9 +90,12 @@ impl std::fmt::Debug for Asset {
 }
 
 impl Asset {
-    /// 允许无客户端标记的整包进入下载核验，其身份仍由安装前预检确认。
+    /// 未绑定的镜像元数据仅用于同标签摘要校验，不能直接进入安装。
     fn downloadable(&self) -> bool {
-        self.reason.is_none() && self.sha256.is_some() && valid_url(&self.url)
+        (self.client.is_some() || self.repo == "MirrorChyan")
+            && self.reason.is_none()
+            && self.sha256.is_some()
+            && valid_url(&self.url)
     }
 
     /// 开始下载前拒绝无有效摘要或非 HTTPS 的候选包。
@@ -227,7 +234,10 @@ fn fallback_error(mut error: Error, warnings: &[Error]) -> Error {
     error
 }
 
+#[derive(Clone)]
 pub struct Provider {
+    settings: Settings,
+    catalog: Arc<Catalog>,
     github_client: Client,
     mirror_client: Client,
     github: String,
@@ -236,9 +246,83 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// 在线命令按权限取得一次快照，无法查版的开发版本仅检查本地状态。
+    pub fn for_project(p: &Project, settings: &Settings, mode: RefreshMode) -> Result<Self> {
+        let mode = if version::parse(&p.current_version).is_ok() {
+            mode
+        } else {
+            RefreshMode::Offline
+        };
+        Self::with_catalog(settings, Arc::new(Catalog::load_for(p, settings, mode)?))
+    }
+
+    /// 保留检查时使用的规则，供当前菜单复用。
+    pub fn catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.catalog)
+    }
+
+    /// 新鲜缓存未涵盖该项目时再刷新一次，绝不重发镜像授权或更换标签。
+    pub fn refresh_missing(
+        &mut self,
+        p: &Project,
+        release: &mut Release,
+        writable: bool,
+    ) -> Result<()> {
+        if release.source != Source::Github
+            || !release.assets.is_empty()
+            || !self.catalog.from_cache
+            || self.catalog.covers(p)
+        {
+            return Ok(());
+        }
+        let mode = if writable {
+            RefreshMode::ForceWritable
+        } else {
+            RefreshMode::ForceReadOnly
+        };
+        let next = Catalog::load_for(p, &self.settings, mode)?;
+        if next.revision > self.catalog.revision {
+            self.catalog = Arc::new(next);
+            *release = self.by_tag(p, &release.tag)?;
+        }
+        Ok(())
+    }
+
+    /// 安装与查询共用同一组代理和下载选项。
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// 在下载前检测过期和被其他会话更新的快照，不能沿用旧的客户端确认。
+    pub fn ensure_current(&self, p: &Project) -> Result<()> {
+        let current = Catalog::load_for(
+            p,
+            &self.settings,
+            crate::compat::remote::RefreshMode::Offline,
+        )?;
+        if self.catalog.expires <= chrono::Utc::now()
+            || (current.expires <= chrono::Utc::now() && current.revision >= self.catalog.revision)
+            || current.revision > self.catalog.revision
+            || (current.revision == self.catalog.revision && current.digest != self.catalog.digest)
+        {
+            return Err(Error::new(
+                5,
+                "兼容规则已变化或过期，请重新检查版本并选择包体",
+            ));
+        }
+        Ok(())
+    }
+
     /// 生产接口固定，项目声明只能提供仓库和资源标识。
     pub fn new(settings: &Settings) -> Result<Self> {
+        Self::with_catalog(settings, Arc::new(Catalog::builtin()))
+    }
+
+    /// 同一次查询、手选、修复和旧包归属检查共用不可变的规则。
+    pub fn with_catalog(settings: &Settings, catalog: Arc<Catalog>) -> Result<Self> {
         Ok(Self {
+            settings: settings.clone(),
+            catalog,
             github_client: client(settings, Source::Github, false)?,
             mirror_client: client(settings, Source::Mirrorchyan, false)?,
             github: "https://api.github.com".into(),
@@ -425,7 +509,10 @@ impl Provider {
             let mut project = p.clone();
             project.repo = repo;
             match self.github_by_tag(&project, tag) {
-                Ok(release) => assets.extend(release.assets),
+                Ok(mut release) => {
+                    self.classify_assets(&project, &mut release);
+                    assets.extend(release.assets);
+                }
                 Err(error) if error.http_status == Some(404) => {}
                 Err(error) => return Err(error),
             }

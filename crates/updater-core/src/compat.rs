@@ -236,6 +236,11 @@ impl Catalog {
         }
     }
 
+    /// 仅未收录项目需要在缓存命中后额外刷新。
+    pub(crate) fn covers(&self, project: &Project) -> bool {
+        self.project_rules(project).is_some()
+    }
+
     /// 只通过声明项目名和仓库同时定位规则。
     fn project_rules(&self, project: &Project) -> Option<&ProjectRules> {
         self.projects.iter().find(|rules| {

@@ -110,7 +110,7 @@ fn candidate(name: &str) -> bool {
             ]))
 }
 
-/// 从附件名识别客户端和架构，未标记包保留为待核验项。
+/// 从附件名提取完整词元，未标记包只能通过精确的项目规则补足身份。
 fn package_metadata(name: &str) -> (Option<String>, Option<String>, Option<String>) {
     let lower = name
         .to_ascii_lowercase()
@@ -144,7 +144,7 @@ fn package_metadata(name: &str) -> (Option<String>, Option<String>, Option<Strin
         None
     };
     let windows = has(&["win", "windows", "win64"]);
-    let other_platform = has(&["linux", "macos", "osx", "darwin"]);
+    let other_platform = has(&["linux", "macos", "osx", "darwin", "android", "ios"]);
     let reason = if windows && other_platform {
         Some("文件名包含多个平台标记".to_owned())
     } else if [x64, arm64, x86]
@@ -233,41 +233,27 @@ fn release(value: &Value, repo: &str) -> Result<Release> {
 }
 
 impl Provider {
-    /// 自动模式只保留同客户端包，没有匹配时保留无标记包供后续核验。
-    fn auto_assets(p: &Project, release: &mut Release) {
-        release.assets.retain(|asset| asset.reason.is_none());
-        if p.entry.is_none() || p.client.is_none() {
-            release.assets.clear();
-            return;
-        }
-        let matching = release.assets.iter().any(|asset| {
-            p.client
-                .as_deref()
-                .is_some_and(|client| asset.client.as_deref() == Some(client))
-        });
-        if matching {
-            release.assets.retain(|asset| {
-                p.client
-                    .as_deref()
-                    .is_some_and(|client| asset.client.as_deref() == Some(client))
-            });
-        } else {
-            let unmarked = release
-                .assets
-                .iter()
-                .filter(|asset| asset.client.is_none())
-                .count();
-            if unmarked > 0 && release.assets.len() > unmarked {
-                for asset in release
-                    .assets
-                    .iter_mut()
-                    .filter(|asset| asset.client.is_none())
-                {
-                    asset.reason = Some("未标记客户端与其他客户端包并列，无法自动识别".into());
-                }
+    /// 规则只能补足缺失的客户端身份，不能解除平台、架构和完整性限制。
+    pub(super) fn classify_assets(&self, p: &Project, release: &mut Release) {
+        for asset in &mut release.assets {
+            if asset.reason.is_none() {
+                self.catalog.classify(p, &release.tag, asset);
             }
-            release.assets.retain(|asset| asset.client.is_none());
+            if asset.reason.is_none() && asset.client.is_none() {
+                asset.reason = Some("无法确定目标客户端，请更新兼容规则".into());
+            }
         }
+    }
+
+    /// 自动和显式文件名选择均只能使用当前客户端，不以包的数量推断身份。
+    fn auto_assets(&self, p: &Project, release: &mut Release) {
+        self.classify_assets(p, release);
+        release.assets.retain(|asset| {
+            p.entry.is_some()
+                && asset.reason.is_none()
+                && asset.client.is_some()
+                && asset.client == p.client
+        });
     }
 
     /// 仅重试网络错误和临时状态，服务端消息不进入日志。
@@ -332,7 +318,7 @@ impl Provider {
     ) -> Result<Vec<Release>> {
         let mut releases = self.github_page(p, page, limit.clamp(1, 30))?.0;
         for release in &mut releases {
-            Self::auto_assets(p, release);
+            self.auto_assets(p, release);
         }
         Ok(releases)
     }
@@ -342,7 +328,7 @@ impl Provider {
         if channel == Channel::Stable {
             let mut r = release(&self.github_get(p, "/latest")?, &p.repo)?;
             if r.allowed(channel) {
-                Self::auto_assets(p, &mut r);
+                self.auto_assets(p, &mut r);
                 return Ok(r);
             }
         }
@@ -363,14 +349,14 @@ impl Provider {
         }
         let mut best =
             best.ok_or_else(|| Error::new(4, "GitHub 发布列表中没有该频道的有效版本"))?;
-        Self::auto_assets(p, &mut best);
+        self.auto_assets(p, &mut best);
         Ok(best)
     }
 
     /// 指定标签必须与返回标签一致，不用最新版代替。
     pub fn by_tag(&self, p: &Project, tag: &str) -> Result<Release> {
         let mut release = self.github_by_tag(p, tag)?;
-        Self::auto_assets(p, &mut release);
+        self.auto_assets(p, &mut release);
         Ok(release)
     }
 
