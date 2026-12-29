@@ -15,6 +15,10 @@ fn pe_x64() -> Vec<u8> {
 /// 机器模式在发出请求或写入前检查授权，拒绝不适用的参数。
 #[test]
 fn unattended() {
+    // 即使两处远程规则都不可用，也能从代理连接发现提前发出的请求。
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("interface.json"),
@@ -50,6 +54,8 @@ fn unattended() {
             2,
         ),
         (vec!["update", "--source", "github", "-y", "-t", "1"], 4),
+        (vec!["update", "--source", "mirrorchyan", "-y"], 4),
+        (vec!["update", "-y"], 4),
         (vec!["check", "--yes"], 2),
         (vec!["rollback", "--proxy", "http://localhost"], 2),
     ] {
@@ -58,6 +64,8 @@ fn unattended() {
             .arg(dir.path())
             .args(&args)
             .arg("--json")
+            .env("HTTPS_PROXY", &address)
+            .env_remove("NO_PROXY")
             .env("MAA_UPDATER_MIRRORCHYAN_CDK", "private")
             .output()
             .unwrap();
@@ -66,8 +74,13 @@ fn unattended() {
         assert_eq!(v["error"]["code"], code);
         assert!(!v.to_string().contains("private"));
         assert!(output.stderr.is_empty());
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{args:?}"
+        );
+        assert!(!dir.path().join(".mpcua").exists(), "{args:?}");
     }
-    assert!(!dir.path().join(".mpcua").exists());
 }
 
 /// 从其他工作目录运行同目录部署的程序，修改常用设置后回到主菜单。

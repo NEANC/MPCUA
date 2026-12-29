@@ -246,9 +246,14 @@ pub struct Provider {
 }
 
 impl Provider {
-    /// 在线命令按权限取得一次快照，无法查版的开发版本仅检查本地状态。
+    /// 本地版本不可比较或所选来源未配置时，只读本地规则，避免无效请求写入缓存。
     pub fn for_project(p: &Project, settings: &Settings, mode: RefreshMode) -> Result<Self> {
-        let mode = if version::parse(&p.current_version).is_ok() {
+        let has_source = match settings.source {
+            Source::Github => !p.repo.is_empty(),
+            Source::Mirrorchyan => p.mirror_enabled,
+            Source::Auto => !p.repo.is_empty() || p.mirror_enabled,
+        };
+        let mode = if has_source && version::parse(&p.current_version).is_ok() {
             mode
         } else {
             RefreshMode::Offline
