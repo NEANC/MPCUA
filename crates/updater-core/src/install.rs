@@ -270,30 +270,28 @@ fn configs(root: &Path, folder: &str, names: &mut Vec<String>) -> Result<()> {
 }
 
 /// 在替换前确认目标可写，正在运行的更新器走自身替换流程。
+#[cfg(windows)]
 fn occupied(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        for attempt in 0..3 {
-            match File::options()
-                .read(true)
-                .write(true)
-                .share_mode(0)
-                .open(path)
-            {
-                Ok(_) => break,
-                Err(e) if attempt < 2 && matches!(e.raw_os_error(), Some(32 | 33)) => {
-                    std::thread::sleep(std::time::Duration::from_millis(180))
-                }
-                Err(_) => {
-                    return Err(Error::new(
-                        8,
-                        format!(
-                            "目标文件被占用或只读，请退出相关程序后重试（{}）",
-                            path.display()
-                        ),
-                    ));
-                }
+    use std::os::windows::fs::OpenOptionsExt;
+    for attempt in 0..3 {
+        match File::options()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+        {
+            Ok(_) => break,
+            Err(e) if attempt < 2 && matches!(e.raw_os_error(), Some(32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(180))
+            }
+            Err(_) => {
+                return Err(Error::new(
+                    8,
+                    format!(
+                        "目标文件被占用或只读，请退出相关程序后重试（{}）",
+                        path.display()
+                    ),
+                ));
             }
         }
     }
@@ -357,6 +355,7 @@ impl Store {
         for name in &names {
             let path = guarded(&self.root, name)?;
             if path.try_exists().map_err(disk)? {
+                #[cfg(windows)]
                 if target.files.contains_key(name) && !current(&path) {
                     occupied(&path)?
                 }
