@@ -1,3 +1,12 @@
+export const clients = ['MFAA', 'MXU', 'PiCLI', 'MWU', 'MFW-CFA'];
+const aliases = {
+  MFAA: ['mfa', 'mfaa', 'mfaavalonia'],
+  MXU: ['mxu'],
+  PiCLI: ['picli', 'maapicli'],
+  MWU: ['mwu'],
+  'MFW-CFA': ['mfw', 'mfwcfa'],
+};
+
 /** 只读应用程序段落的首个项目链接，保留清单外的已知项目。 */
 export function discover(doc, known) {
   const section = doc.split(/^### 应用程序[ \t]*\r?$/m)[1]?.split(/^#{1,3} /m)[0] ?? '';
@@ -37,17 +46,40 @@ export function eligible(snapshot, policy, tag) {
   return p;
 }
 
+/** 与 Rust provider 使用相同的词元和别名，排除补丁、源码与其他平台。 */
+export function packages({ nodes, totalCount }) {
+  if (nodes.length !== totalCount) return null;
+  const assets = [];
+  for (const { name, digest } of nodes) {
+    if (!/\.(zip|7z)$/i.test(name)) continue;
+    const words = name.toLowerCase().replace(/x86[_-]64/g, 'x64').split(/[^a-z0-9]+/);
+    const has = options => options.some(word => words.includes(word));
+    if (has(['source', 'patch', 'incremental', 'delta', 'symbols', 'resource', 'resources', 'online', 'installer'])) continue;
+    const windows = has(['win', 'windows', 'win64']);
+    const other = has(['linux', 'macos', 'osx', 'darwin', 'android', 'ios']);
+    const x64 = has(['x64', 'amd64', 'win64']);
+    const arm = has(['arm64', 'aarch64']);
+    const otherArch = arm || has(['x86', 'i386', 'i686', 'win32']);
+    if ((windows && other) || (x64 && otherArch)) return null;
+    if (other || arm) continue;
+    const marked = clients.filter(client => has(aliases[client]));
+    if (!windows || !x64 || marked.length > 1 || !/\.zip$/i.test(name)
+      || /[\/\\:{}\p{Cc}]/u.test(name) || name.trim() !== name || !/^sha256:[a-f0-9]{64}$/.test(digest)) return null;
+    const client = marked[0] ?? null;
+    if (assets.some(a => a.client === client)) return null;
+    assets.push({ name, digest, client });
+  }
+  return assets;
+}
+
 /** 要求仓库身份、Windows x64 文件名、完整的资产列表和 GitHub 摘要一致。 */
 export function candidates(snapshot, policy, repo) {
   if (!repo || repo.isArchived || repo.isPrivate || repo.id !== policy.id || repo.nameWithOwner !== policy.repo) return [];
   return repo.releases.nodes.filter(r => {
     if (r.isDraft || !r.tagCommit || !eligible(snapshot, policy, r.tagName)) return false;
-    const { nodes, totalCount } = r.releaseAssets;
-    if (nodes.length !== totalCount) return false;
-    const packages = nodes.filter(a => /\.(zip|7z)$/i.test(a.name)
-      && !/(?:^|[^a-z0-9])(?:linux|macos|osx|android|darwin|arm64|aarch64)(?:[^a-z0-9]|$)/i.test(a.name));
-    return packages.length === 1 && packages[0].name === policy.file.replace('{tag}', r.tagName)
-      && /^sha256:[\da-f]{64}$/.test(packages[0].digest);
+    const assets = packages(r.releaseAssets);
+    return assets?.length === 1 && assets[0].name === policy.file.replace('{tag}', r.tagName)
+      && (assets[0].client === null || assets[0].client === policy.client);
   });
 }
 

@@ -200,3 +200,11 @@ test('同仓库项目名仅忽略 ASCII 大小写，保留非 ASCII 字母差异
   assert.deepEqual(next.projects[0], upper);
   assert.equal(next.projects[1].assets.at(-1).to, tag);
 });
+
+test('纯 ARM 和 Linux 包不影响单包镜像，混合平台或架构标记阻止审批', () => {
+  const mixed = release(name, 'Demo-aarch64.zip', 'Demo-win-arm64.zip', 'Demo-linux-x64.zip');
+  assert.equal(reviewCandidate(snapshot, repo, mixed, proof)?.mirror, true);
+  for (const conflict of ['Demo-win-x64-arm64-MFAA.zip', 'Demo-win-x64-linux.zip']) {
+    assert.equal(reviewCandidate(snapshot, repo, release(name, conflict), proof), null);
+  }
+});

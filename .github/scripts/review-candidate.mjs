@@ -1,13 +1,6 @@
-import { parsePi, revise, versionKey } from './sync-compat.mjs';
+import { clients, packages, parsePi, revise, versionKey } from './sync-compat.mjs';
 
-export const clients = ['MFAA', 'MXU', 'PiCLI', 'MWU', 'MFW-CFA'];
-const aliases = {
-  MFAA: ['mfa', 'mfaa', 'mfaavalonia'],
-  MXU: ['mxu'],
-  PiCLI: ['picli', 'maapicli'],
-  MWU: ['mwu'],
-  'MFW-CFA': ['mfw', 'mfwcfa'],
-};
+export { clients };
 export const requiredFiles = ['.github/workflows/install.yml', '.github/workflows/mirrorchyan_release.yml', 'tools/install.py'];
 const oidPattern = /^[0-9a-f]{40}$/;
 
@@ -35,30 +28,6 @@ function available(snapshot, repo, project, tag) {
     const to = versionKey(rule.to);
     return from && to && (key < from || key > to);
   });
-}
-
-/** 与 Rust provider 使用相同的词元和别名，排除补丁、源码与其他平台。 */
-function packages({ nodes, totalCount }) {
-  if (nodes.length !== totalCount) return null;
-  const assets = [];
-  for (const { name, digest } of nodes) {
-    if (!/\.(zip|7z)$/i.test(name)) continue;
-    const words = name.toLowerCase().replace(/x86[_-]64/g, 'x64').split(/[^a-z0-9]+/);
-    const has = options => options.some(word => words.includes(word));
-    if (has(['source', 'patch', 'incremental', 'delta', 'symbols', 'resource', 'resources', 'online', 'installer'])) continue;
-    const windows = has(['win', 'windows', 'win64']);
-    const other = has(['linux', 'macos', 'osx', 'darwin', 'android', 'ios']);
-    const x64 = has(['x64', 'amd64', 'win64']);
-    const otherArch = has(['x86', 'i386', 'i686', 'win32', 'arm64', 'aarch64']);
-    if ((!windows && other) || (windows && !x64 && otherArch)) continue;
-    const marked = clients.filter(client => has(aliases[client]));
-    if (!windows || !x64 || other || otherArch || marked.length > 1 || !/\.zip$/i.test(name)
-      || /[\/\\:{}\p{Cc}]/u.test(name) || name.trim() !== name || !/^sha256:[a-f0-9]{64}$/.test(digest)) return null;
-    const client = marked[0] ?? null;
-    if (assets.some(a => a.client === client)) return null;
-    assets.push({ name, digest, client });
-  }
-  return assets;
 }
 
 /** 同一发行的明确包保留原客户端，未标记包只能占用一个空闲客户端。 */

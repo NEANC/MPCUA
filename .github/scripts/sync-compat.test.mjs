@@ -167,3 +167,27 @@ test('只读连接断开最多补一次，写入、限流和超时不重试', ()
     assert.throws(() => request(() => replies.shift(), retry), /GitHub/);
   }
 });
+
+test('自动同步忽略其他平台的整包，但拒绝混合平台或架构标记及不明确的第二包', () => {
+  const releases = name => {
+    const nodes = [asset, { ...asset, name }];
+    return { ...repo, releases: { nodes: [{ ...release, releaseAssets: { nodes, totalCount: 2 } }] } };
+  };
+  for (const name of ['Demo-linux-x64.zip', 'Demo-win-arm64.zip', 'Demo-aarch64.zip']) {
+    assert.equal(candidates(snapshot, policy, releases(name)).length, 1, name);
+  }
+  for (const name of ['Demo-win-x64-arm64-MFAA.zip', 'Demo-win-x64-linux.zip', 'Demo.zip']) {
+    assert.deepEqual(candidates(snapshot, policy, releases(name)), [], name);
+  }
+});
+
+test('只在文件名中的客户端与跟踪策略一致时自动签发', () => {
+  for (const [suffix, count] of [['MXU', 1], ['MFAA', 0]]) {
+    const file = 'Demo-win-x86_64-{tag}-' + suffix + '.zip';
+    const project = snapshot.projects[0];
+    const current = { ...snapshot, projects: [{ ...project, assets: [{ ...project.assets[0], file }] }] };
+    const nodes = [{ ...asset, name: file.replace('{tag}', tag) }];
+    const upstream = { ...repo, releases: { nodes: [{ ...release, releaseAssets: { nodes, totalCount: 1 } }] } };
+    assert.equal(candidates(current, { ...policy, file }, upstream).length, count, suffix);
+  }
+});
