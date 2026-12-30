@@ -1,9 +1,17 @@
-name: 发布签名兼容规则
+name: 兼容规则 JSON · 签发并发布
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('兼容规则测试 · PR #{0}', github.event.number)
+      || inputs.force && '强制签发并发布 JSON' || '签发并发布兼容规则 JSON' }}
 
 on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      force:
+        description: 强制签发并发布 compat/projects.json（修订号未变时自动加一）
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       plan:
@@ -58,6 +66,7 @@ jobs:
         id: source
         env:
           PLAN: ${{ inputs.plan }}
+          FORCE_PUBLISH: ${{ inputs.force }}
           GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --depth=1 --no-tags origin refs/heads/compat

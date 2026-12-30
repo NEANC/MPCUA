@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as tracking from './tracking-pr.mjs';
+import { policyAt, update } from './sync-compat.mjs';
 
 const master = 'a'.repeat(40);
 const commit = 'b'.repeat(40);
@@ -8,15 +9,16 @@ const tree = 'c'.repeat(40);
 const baseTree = 'd'.repeat(40);
 const repo = 'NEANC/MPCUA';
 const url = 'https://github.com/' + repo + '/pull/42';
-const policy = {
-  repo: 'org/demo', id: 'R_demo', project: 'Demo', rid: 'Demo', client: 'MXU',
-  file: 'Demo-win-x86_64-{tag}.zip', baseline: 'v1.2.3', interface: 'assets/interface.json',
+const identity = {
+  repo: 'org/demo', id: 'R_demo', project: 'Demo', rid: 'Demo',
+  file: 'Demo-win-x86_64-{tag}.zip', interface: 'assets/interface.json',
   files: {
     '.github/workflows/install.yml': 'e'.repeat(40),
     '.github/workflows/mirrorchyan_release.yml': 'f'.repeat(40),
     'tools/install.py': '1'.repeat(40),
   },
 };
+const policy = { ...identity, baseline: 'v1.2.3', client: 'MXU' };
 const old = { ...policy, baseline: 'v1.2.2', client: 'MFAA' };
 const other = { ...policy, repo: 'org/other', id: 'R_other', project: 'Other' };
 
@@ -90,17 +92,80 @@ function propose(state) {
   return tracking.proposeTracking(state.api, policy, 13, master);
 }
 
-test('只替换匹配项目的策略，保留其他项目和观察清单', () => {
+const start = { from: 'v1.2.2', client: 'MFAA' };
+const current = { from: 'v1.2.3', client: 'MXU' };
+
+test('跟踪 PR 将旧的单基线升级为变化点，保留其他项目和观察清单', () => {
   const state = fixture();
   assert.deepEqual(propose(state), { url, created: true });
-  assert.deepEqual(state.sources, { watch: ['org/watch'], auto: [policy, other] });
+  assert.deepEqual(state.sources, { watch: ['org/watch'], auto: [{ ...identity, changes: [start, current] }, other] });
   assert.deepEqual(state.writes, ['git/trees', 'git/commits', 'git/refs', 'pulls']);
 });
 
 test('新增项目只追加一条策略', () => {
   const state = fixture([other]);
   propose(state);
-  assert.deepEqual(state.sources, { watch: ['org/watch'], auto: [other, policy] });
+  assert.deepEqual(state.sources, { watch: ['org/watch'], auto: [other, { ...identity, changes: [current] }] });
+});
+
+test('共享 RID 再次换回旧客户端，生成的配置只延伸最后一个已确认区间', () => {
+  const state = fixture([{ ...identity, changes: [start, current] }]);
+  tracking.proposeTracking(state.api, { ...old, baseline: 'v1.2.4' }, 13, master);
+  const [source] = state.sources.auto;
+  assert.deepEqual(source.changes, [start, current, { from: 'v1.2.4', client: 'MFAA' }]);
+  const mirror = [start, current, { from: 'v1.2.4', client: 'MFAA' }].map(p => ({ ...p, rid: 'Demo', to: p.from }));
+  const snapshot = { revision: 2, projects: [{ repo: policy.repo, project: policy.project, mirror,
+    assets: mirror.map(r => ({ ...r, file: policy.file })) }] };
+  const next = update(snapshot, [source], [[0, 'v1.2.5']], Date.now(), new Map([[policy.repo, ['v1.2.4', 'v1.2.5']]]));
+  assert.deepEqual(next.projects[0].mirror.map(r => [r.client, r.from, r.to]), [
+    ['MFAA', 'v1.2.2', 'v1.2.2'], ['MXU', 'v1.2.3', 'v1.2.3'], ['MFAA', 'v1.2.4', 'v1.2.5'],
+  ]);
+});
+
+test('同一客户端重新确认打包文件只推进核实基线，不新增 UI 变化点', () => {
+  const state = fixture([{ ...identity, changes: [start, current] }]);
+  const files = { ...policy.files, 'tools/install.py': '8'.repeat(40) };
+  tracking.proposeTracking(state.api, { ...policy, baseline: 'v1.2.5', files }, 13, master);
+  const [source] = state.sources.auto;
+  assert.deepEqual(source, { ...identity, changes: [start, current], baseline: 'v1.2.5', files });
+  const stale = fixture([source]);
+  assert.throws(() => tracking.proposeTracking(stale.api, { ...old, baseline: 'v1.2.4' }, 13, master), /基线/);
+  assert.deepEqual(stale.writes, []);
+});
+
+test('更换 RID 和附件模板时历史版本仍使用此前的声明', () => {
+  const state = fixture([{ ...identity, changes: [start, current] }]);
+  tracking.proposeTracking(state.api, { ...policy, rid: 'New', file: 'New-{tag}.zip', baseline: 'v1.2.4' }, 13, master);
+  const [source] = state.sources.auto;
+  assert.equal(policyAt(source, 'v1.2.2').client, 'MFAA');
+  assert.equal(policyAt(source, 'v1.2.3').rid, 'Demo');
+  assert.equal(policyAt(source, 'v1.2.3').file, policy.file);
+  assert.equal(policyAt(source, 'v1.2.4').rid, 'New');
+  assert.equal(policyAt(source, 'v1.2.4').file, 'New-{tag}.zip');
+});
+
+test('单版换端只阻断旧策略，重新确认跟踪后可以在例外之后继续', () => {
+  const original = { ...identity, changes: [start, current] };
+  const mirror = [start, current, { from: 'v1.2.4', client: 'MFAA' }, { from: 'v1.2.5', client: 'MXU' }]
+    .map(r => ({ ...r, to: r.from, rid: 'Demo' }));
+  const snapshot = { revision: 4, projects: [{ repo: policy.repo, project: policy.project, mirror,
+    assets: mirror.map(r => ({ ...r, file: policy.file })) }] };
+  const tags = new Map([[policy.repo, ['v1.2.3', 'v1.2.4', 'v1.2.5', 'v1.2.6']]]);
+  const extend = source => update(snapshot, [source], [[0, 'v1.2.6']], Date.now(), tags);
+  assert.throws(() => extend(original), /范围/);
+  const state = fixture([original]);
+  tracking.proposeTracking(state.api, { ...policy, baseline: 'v1.2.5' }, 13, master);
+  const next = extend(state.sources.auto[0]);
+  assert.deepEqual(next.projects[0].mirror, [...mirror.slice(0, 3), { ...mirror[3], to: 'v1.2.6' }]);
+  assert.deepEqual(next.projects[0].assets[2], snapshot.projects[0].assets[2]);
+});
+
+test('同版或逆序跟踪选择不能重写已生效的变化点', () => {
+  for (const from of ['v1.2.3', 'v1.2.4']) {
+    const state = fixture([{ ...identity, changes: [start, { from, client: 'PiCLI' }] }]);
+    assert.throws(() => propose(state), /基线/);
+    assert.deepEqual(state.writes, []);
+  }
 });
 
 test('策略 PR 按更新器的 ASCII 规则区分非 ASCII 项目名', () => {

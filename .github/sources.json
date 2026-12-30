@@ -6,9 +6,11 @@
       "id": "R_kgDOUbctXQ",
       "project": "MaaAshArms",
       "rid": "MaaAshArms",
-      "client": "MXU",
       "file": "MaaAshArms-win-x86_64-{tag}.zip",
-      "baseline": "v1.0.0-beta.115",
+      "changes": [
+        { "from": "v1.0.0-beta.105", "client": "MFAA" },
+        { "from": "v1.0.0-beta.111", "client": "MXU" }
+      ],
       "interface": "assets/interface.json",
       "files": {
         ".github/workflows/install.yml": "90f32f4eb6387b9848a7a2190e726d58bb26319c",

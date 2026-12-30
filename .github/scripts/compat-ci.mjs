@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { inspectEnvelope, publicKeyFromRaw } from './publish-compat.mjs';
-import { candidates, confirm, covers, discover, eligible, packages, update, versionKey } from './sync-compat.mjs';
+import { baseline, inspectEnvelope, publicKeyFromRaw } from './publish-compat.mjs';
+import { candidates, confirm, covers, discover, eligible, packages, policyAt, revise, update, versionKey } from './sync-compat.mjs';
 import { applyReview, findProject, needsReview, requiredFiles, reviewCandidate, trackingPolicy } from './review-candidate.mjs';
 import { authorize, checkTicket, closeTicket, loadTickets, requireOwner, syncTickets } from './review-issues.mjs';
 import { proposeTracking } from './tracking-pr.mjs';
@@ -129,7 +129,7 @@ export function scan(snapshot, config, repos, readEvidence, now = Date.now(), ti
   pending.forEach(({ policy, index, release }, i) => {
     const ok = confirm(policy, proofs[i]);
     if (ok) changes.push([index, release.tagName]);
-    lines.push([policy.repo, release.tagName, ok ? '已核实 ' + policy.client : '人工确认打包配置或 RID'].join(' '));
+    lines.push([policy.repo, release.tagName, ok ? '已核实 ' + policyAt(policy, release.tagName).client : '人工确认打包配置或 RID'].join(' '));
   });
   for (const [name, repo] of repos) {
     const latest = repo?.releases.nodes.find(r => !r.isDraft);
@@ -217,7 +217,7 @@ export function collectReviews(snapshot, config, repos, changes, readProofs) {
     for (const release of repo.releases.nodes) {
       const tag = release.tagName;
       if (release.isDraft || !release.tagCommit || !versionKey(tag)
-        || (policy && versionKey(tag) <= versionKey(policy.baseline))
+        || (policy && versionKey(tag) <= versionKey(policy.baseline ?? policy.changes.at(-1).from))
         || changes.some(([i, t]) => config.auto[i].repo === name && t === tag)
         || !needsReview(known, packages(release.releaseAssets))) continue;
       pending.push({ repo, release });
@@ -316,6 +316,18 @@ export function checkRun(api, attempt, sha) {
   }
 }
 
+/** 仅为所有者直接选择的同修订正文分配新修订，不能把旧分支的低修订重新发布。 */
+export function forceRevision(source, previous, key, now = Date.now()) {
+  const current = previous ? inspectEnvelope(previous, key).snapshot.revision : 0;
+  const minimum = Math.max(baseline, current);
+  const snapshot = JSON.parse(source);
+  if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < minimum) {
+    throw new Error('强制签发也需要有效且不低于当前版本的修订号');
+  }
+  if (snapshot.revision > minimum) return source;
+  return Buffer.from(JSON.stringify(revise(snapshot, now, true), null, 2) + '\n');
+}
+
 /** 由工作流传入固定的规则分支提交，预览模式只写报告。 */
 function main(mode) {
   const { GITHUB_EVENT_NAME: trigger, GITHUB_RUN_ATTEMPT: attempt, GITHUB_OUTPUT: output } = process.env;
@@ -357,7 +369,15 @@ function main(mode) {
     return;
   }
   if (mode === 'prepare') {
-    if (!plan && trigger === 'workflow_dispatch') return;
+    if (!plan && trigger === 'workflow_dispatch') {
+      if (process.env.FORCE_PUBLISH === 'true') {
+        const previous = existsSync('current.signed.json') ? readFileSync('current.signed.json') : null;
+        const next = forceRevision(source, previous, key);
+        writeFileSync('projects.json', next);
+        console.log('手动强制签发 revision ' + JSON.parse(next).revision);
+      }
+      return;
+    }
     const previous = readFileSync('current.signed.json');
     let next;
     if (trigger === 'issues') {
