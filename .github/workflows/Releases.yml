@@ -4,8 +4,10 @@ on:
   push:
     branches: [master]
     tags: ['v1.*']
+    paths-ignore: ['.github/sources.json']
   pull_request:
     branches: [master]
+    paths-ignore: ['.github/sources.json']
   workflow_dispatch:
 
 permissions:

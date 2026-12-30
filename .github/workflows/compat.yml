@@ -4,6 +4,11 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      plan:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -12,6 +17,7 @@ jobs:
   test:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
       - uses: actions/checkout@v7
         with:
@@ -20,15 +26,21 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test .github/scripts/publish-compat.test.mjs
+      - run: node --test .github/scripts/*.test.mjs
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    if: >-
+      github.repository == 'NEANC/MPCUA' && github.ref == 'refs/heads/master' && github.run_attempt == 1 &&
+      ((github.event_name == 'workflow_dispatch' && github.actor_id == '30574631') ||
+       (github.event_name == 'issues' && github.event.sender.id == 30574631 && inputs.plan != '') ||
+       (github.event_name == 'schedule' && inputs.plan != ''))
     concurrency: compat-signing
     runs-on: ubuntu-latest
+    timeout-minutes: 6
     environment: compat-signing
     permissions:
       contents: write
+      issues: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,46 +52,49 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
-      - name: 下载并记录规则分支
+      - name: 在审批复核前构建校验器
+        run: cargo build --locked -p updater-core --example verify_compat
+      - name: 签名前核实规则分支和审批状态
         id: source
         env:
+          PLAN: ${{ inputs.plan }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --no-tags origin refs/heads/compat
-          echo "commit=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          git fetch --depth=1 --no-tags origin refs/heads/compat
+          RULES_HEAD=$(git rev-parse FETCH_HEAD)
+          export RULES_HEAD
+          echo "RULES_HEAD=$RULES_HEAD" >> "$GITHUB_ENV"
           git show FETCH_HEAD:projects.json > projects.json
           if git cat-file -e FETCH_HEAD:v1/rules.json 2>/dev/null; then
             git show FETCH_HEAD:v1/rules.json > current.signed.json
-            git rev-parse FETCH_HEAD:v1/rules.json > current.sha
             echo 'previous=current.signed.json' >> "$GITHUB_OUTPUT"
           else
-            : > current.sha
             echo 'previous=-' >> "$GITHUB_OUTPUT"
           fi
-      - name: 校验源规则和签名
-        run: cargo run --locked -p updater-core --example verify_compat -- --source projects.json
+          node .github/scripts/compat-ci.mjs prepare
+          target/debug/examples/verify_compat --source projects.json
       - name: 签名更高修订
         env:
           MPCUA_COMPAT_PRIVATE_KEY: ${{ secrets.MPCUA_COMPAT_PRIVATE_KEY }}
           PREVIOUS: ${{ steps.source.outputs.previous }}
         run: node .github/scripts/publish-compat.mjs sign projects.json "$PREVIOUS" crates/updater-core/src/compat/public-key.bin signed.json
       - name: 验证发布物
-        run: cargo run --locked -p updater-core --example verify_compat -- --signed signed.json
-      - name: 确认规则源未变化并发布
+        run: target/debug/examples/verify_compat --signed signed.json
+      - name: 一次提交规则源和签名
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_COMMIT: ${{ steps.source.outputs.commit }}
+          PLAN: ${{ inputs.plan }}
+        run: node .github/scripts/compat-ci.mjs publish
+      - name: 核对 GitHub Raw 和 jsDelivr
         run: |
-          git fetch --no-tags origin refs/heads/compat
-          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED_COMMIT"
-          sha=$(cat current.sha)
-          base64 -w 0 signed.json > content.txt
-          jq -n --rawfile content content.txt --arg sha "$sha" '{message:"chore(compat): 发布签名兼容规则",content:$content,branch:"compat"} + (if $sha == "" then {} else {sha:$sha} end)' > request.json
-          gh api --method PUT repos/${GITHUB_REPOSITORY}/contents/v1/rules.json --input request.json
-          for attempt in 1 2 3 4 5 6; do
-            if curl --fail --silent --show-error --max-time 10 https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/compat/v1/rules.json -o published.json; then
-              if cmp -s signed.json published.json && cargo run --locked -p updater-core --example verify_compat -- --signed published.json; then exit 0; fi
+          for attempt in 1 2 3; do
+            if curl -fsS --max-time 8 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/compat/v1/rules.json?rev=$RULES_HEAD" -o raw.json && cmp -s signed.json raw.json; then
+              break
             fi
-            sleep 5
+            sleep 3
           done
-          exit 1
+          cmp signed.json raw.json
+          target/debug/examples/verify_compat --signed raw.json
+          if ! curl -fsS --max-time 8 "https://cdn.jsdelivr.net/gh/$GITHUB_REPOSITORY@compat/v1/rules.json" -o cdn.json || ! cmp -s signed.json cdn.json; then
+            echo "::warning::jsDelivr 尚未同步本次签名，保留已验证的 Raw 发布结果"
+          fi
