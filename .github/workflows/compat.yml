@@ -30,9 +30,9 @@ jobs:
 
   publish:
     if: >-
-      github.repository == 'NEANC/MPCUA' && github.ref == 'refs/heads/master' &&
-      ((github.event_name == 'workflow_dispatch' && github.actor_id == '30574631' && github.run_attempt == 1) ||
-       (github.event_name == 'issues' && github.event.sender.id == 30574631 && github.run_attempt == 1 && inputs.plan != '') ||
+      github.repository == 'NEANC/MPCUA' && github.ref == 'refs/heads/master' && github.run_attempt == 1 &&
+      ((github.event_name == 'workflow_dispatch' && github.actor_id == '30574631') ||
+       (github.event_name == 'issues' && github.event.sender.id == 30574631 && inputs.plan != '') ||
        (github.event_name == 'schedule' && inputs.plan != ''))
     concurrency: compat-signing
     runs-on: ubuntu-latest
@@ -49,7 +49,12 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: 核实规则分支与自动提议
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+      - name: 在审批复核前构建校验器
+        run: cargo build --locked -p updater-core --example verify_compat
+      - name: 签名前核实规则分支和审批状态
         id: source
         env:
           PLAN: ${{ inputs.plan }}
@@ -67,11 +72,7 @@ jobs:
             echo 'previous=-' >> "$GITHUB_OUTPUT"
           fi
           node .github/scripts/compat-ci.mjs prepare
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          toolchain: stable
-      - name: 校验源规则
-        run: cargo run --locked -p updater-core --example verify_compat -- --source projects.json
+          target/debug/examples/verify_compat --source projects.json
       - name: 签名更高修订
         env:
           MPCUA_COMPAT_PRIVATE_KEY: ${{ secrets.MPCUA_COMPAT_PRIVATE_KEY }}

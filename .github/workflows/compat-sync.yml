@@ -22,9 +22,9 @@ concurrency:
 jobs:
   scan:
     if: >-
-      github.repository == 'NEANC/MPCUA' && github.ref == 'refs/heads/master' &&
+      github.repository == 'NEANC/MPCUA' && github.ref == 'refs/heads/master' && github.run_attempt == 1 &&
       (github.event_name != 'issues' ||
-        (github.run_attempt == 1 && github.event.sender.id == 30574631 &&
+        (github.event.sender.id == 30574631 &&
          github.event.issue.user.id == 41898282 &&
          startsWith(github.event.issue.body, '<!-- mpcua-v1 ') &&
          (startsWith(github.event.label.name, '本版 · ') || startsWith(github.event.label.name, '跟踪 · ') ||

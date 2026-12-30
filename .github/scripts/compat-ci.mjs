@@ -214,13 +214,13 @@ export function collectReviews(snapshot, config, repos, changes, readProofs) {
 
 /** 点击和签名分别运行同一核验逻辑，不接受由外部请求指定的 JSON。 */
 export function decide(snapshot, api, event, attempt, readCandidate) {
-  const { repo, tag, client, track } = authorize(api, event, attempt);
+  const { repo, tag, client, track, labelEvent } = authorize(api, event, attempt);
   const candidate = readCandidate(repo, tag);
   checkTicket(event.issue, candidate, client);
   const policy = track ? trackingPolicy(candidate, client) : null;
   if (track && !policy) throw new Error('缺少长期跟踪所需的构建证据');
   const next = client ? applyReview(snapshot, candidate, client) : null;
-  return { next, review: { number: event.issue.number, client, policy } };
+  return { next, review: { number: event.issue.number, labelEvent, client, policy } };
 }
 
 /** 拒绝过期选择后仅清理仍属于本次点击的标签，权限或事件失效时禁止写入。 */
@@ -291,11 +291,21 @@ export function finish(api, review, sha) {
   if (failure) throw failure;
 }
 
+/** 已撤销的策略不得通过重跑或排队中的旧版工作流继续生效。 */
+export function checkRun(api, attempt, sha) {
+  if (attempt !== '1' || !sha || api('GET', 'git/ref/heads/master').object.sha !== sha) {
+    throw new Error('请基于当前 master 重新发起操作，旧任务不可重跑');
+  }
+}
+
 /** 由工作流传入固定的规则分支提交，预览模式只写报告。 */
 function main(mode) {
   const { GITHUB_EVENT_NAME: trigger, GITHUB_RUN_ATTEMPT: attempt, GITHUB_OUTPUT: output } = process.env;
   const event = process.env.GITHUB_EVENT_PATH && JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
   const plan = process.env.PLAN && JSON.parse(process.env.PLAN);
+  if (['schedule', 'issues', 'workflow_dispatch'].includes(trigger) && mode !== 'finish') {
+    checkRun(api, attempt, process.env.GITHUB_SHA);
+  }
   if (mode === 'finish') {
     if (trigger !== 'issues' || plan.review.number !== event.issue.number) throw new Error('缺少审批记录');
     requireOwner(api, event, attempt);

@@ -56,7 +56,14 @@ export function authorize(api, event, attempt) {
     || decisions.length !== 1 || decisions[0].id !== label.id || decisions[0].name !== label.name) {
     throw new Error('待办已变更，请移除处理标签后重新选择一项');
   }
-  return { repo: match[1], tag: match[2], client: label.name.split(' · ')[1] ?? null, track: label.name.startsWith('跟踪') };
+  const history = events(api, issue.number);
+  const last = history.filter(e => e.label?.name === label.name && ['labeled', 'unlabeled'].includes(e.event))
+    .sort((a, b) => b.id - a.id)[0];
+  if (completed(history) || last?.event !== 'labeled' || last.actor?.id !== ownerId || !last.id) {
+    throw new Error('待办已处理或最新贴标事件不属于所有者');
+  }
+  return { repo: match[1], tag: match[2], client: label.name.split(' · ')[1] ?? null,
+    track: label.name.startsWith('跟踪'), labelEvent: last.id };
 }
 
 /** 不从 Issue 读取规则值。新旧证据或允许的客户端不一致时保持待办打开。 */
@@ -74,6 +81,16 @@ function* list(api, path) {
     yield* items;
     if (items.length < 100) return;
   }
+}
+
+/** 标签本身只有定义 ID，时间线中的事件 ID 才对应具体一次操作。 */
+function events(api, number) {
+  return Array.from(list(api, 'issues/' + number + '/events?'));
+}
+
+/** 机器人办结的版本保持终态，即使之后被手动重开。 */
+function completed(history) {
+  return history.some(e => e.event === 'closed' && e.actor?.id === botId);
 }
 
 /** 已有决定或尚待确认的版本均不允许被下一次自动扫描越过。 */
@@ -117,6 +134,7 @@ export function syncTickets(api, tickets, reviews) {
       if (closer?.id === botId) continue;
     }
     if (current.state === 'open' && current.title === next.title && current.body.replaceAll('\r\n', '\n') === next.body) continue;
+    if (completed(events(api, current.number))) continue;
     for (const label of current.labels.filter(l => actions.includes(l.name))) {
       api('DELETE', path + '/labels/' + encodeURIComponent(label.name));
     }

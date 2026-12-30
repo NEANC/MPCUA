@@ -20,22 +20,39 @@ function fixture(name = '本版 · MXU') {
     action: 'labeled', sender: owner, label, issue };
   const current = structuredClone(issue);
   const permission = { permission: 'admin', user: owner };
+  const history = [{ id: 555, event: 'labeled', label, actor: owner }];
   const api = (method, path) => {
     assert.equal(method, 'GET');
     if (path === 'collaborators/NEANC/permission') return permission;
+    if (path === 'issues/13/events?per_page=100&page=1') return history;
     assert.equal(path, 'issues/13');
     return current;
   };
-  return { api, event, current, permission };
+  return { api, event, current, permission, history };
 }
 
 test('审批只接受所有者亲自选择的唯一标签，忽略与长期跟踪各有独立操作', () => {
   for (const [name, client, track] of [['本版 · MXU', 'MXU', false], ['跟踪 · MFAA', 'MFAA', true], ['忽略本版', null, false]]) {
     const { api, event } = fixture(name);
     const choice = review.authorize(api, event, '1');
-    assert.deepEqual(choice, { repo: 'org/demo', tag: 'v1.2.1', client, track });
+    assert.deepEqual(choice, { repo: 'org/demo', tag: 'v1.2.1', client, track, labelEvent: 555 });
     assert.doesNotThrow(() => review.checkTicket(event.issue, candidate, client));
   }
+});
+
+test('核对最新贴标人的数字身份，拒绝同秒换人重贴、已撤销或已由机器人办结的待办', () => {
+  for (const change of [
+    { id: 556, event: 'labeled', actor: { ...owner, id: 3 } },
+    { id: 557, event: 'unlabeled', actor: owner },
+    { id: 558, event: 'closed', actor: bot },
+  ]) {
+    const { api, event, history } = fixture();
+    history.push({ label: event.label, ...change });
+    assert.throws(() => review.authorize(api, event, '1'));
+  }
+  const { api, event, history } = fixture();
+  history.length = 0;
+  assert.throws(() => review.authorize(api, event, '1'));
 });
 
 test('拒绝伪造仓库、点击人、机器人待办、越权及重跑，无法查询实时权限时终止', () => {
@@ -82,6 +99,7 @@ function board(issues) {
     if (method === 'GET') {
       if (path.startsWith('issues?')) return issues;
       if (path.startsWith('labels?')) return [];
+      if (path.includes('/events?')) return issues[0].history ?? [];
       if (path.startsWith('issues/')) return issues.find(i => path === 'issues/' + i.number);
       assert.fail(path);
     }
@@ -117,6 +135,9 @@ test('同版本证据变化时更新原待办、清除旧选择，已由机器�
   const manual = board([{ ...current, state: 'closed', state_reason: 'not_planned', closed_by: owner }]);
   review.syncTickets(manual.api, review.loadTickets(manual.api), [candidate]);
   assert.ok(manual.writes.some(w => w.body?.state === 'open'));
+  const reopened = board([{ ...current, history: [{ event: 'closed', actor: bot }, { event: 'reopened', actor: owner }] }]);
+  review.syncTickets(reopened.api, review.loadTickets(reopened.api), [{ ...candidate, oid: 'b'.repeat(40) }]);
+  assert.deepEqual(reopened.writes, []);
 });
 
 test('发布成功或忽略才关闭对应待办，同时回填结果', () => {

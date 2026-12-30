@@ -25,13 +25,15 @@ function click(candidate, name) {
   const label = { id: 8, name };
   const issue = { ...ticket(candidate), id: 120, number: 7, state: 'open', user: { id: 41898282 }, labels: [label] };
   const event = { action: 'labeled', issue, sender, label, repository: { id: 1512075552, full_name: 'NEANC/MPCUA', owner: sender } };
+  const history = [{ id: 440, event: 'labeled', actor: sender, label }];
   const api = (method, path) => {
     assert.equal(method, 'GET');
     if (path === 'issues/7') return issue;
+    if (path === 'issues/7/events?per_page=100&page=1') return history;
     assert.equal(path, 'collaborators/NEANC/permission');
     return { user: sender, permission: 'admin' };
   };
-  return { api, event };
+  return { api, event, history };
 }
 
 test('新项目只生成待办，普通确认只签本版，跟踪必须另经策略 PR', () => {
@@ -94,6 +96,20 @@ test('签名前重核批准事件、规则分支和长期策略，不能将忽�
   assert.throws(() => verify({ head, review: { ...review, policy: null } }, c));
   const skip = click(c, '忽略本版');
   assert.throws(() => ci.prepareReview(base, head, { head, review }, skip.api, skip.event, '1', () => c));
+  const replaced = click(c, '跟踪 · MXU');
+  replaced.history[0].id++;
+  assert.throws(() => ci.prepareReview(base, head, { head, review }, replaced.api, replaced.event, '1', () => c));
+});
+
+test('拒绝旧定时任务和排队期间已撤回的主线策略', () => {
+  const latest = (method, path) => {
+    assert.equal(method, 'GET');
+    assert.equal(path, 'git/ref/heads/master');
+    return { object: { sha: head } };
+  };
+  assert.throws(() => ci.checkRun(latest, '2', head));
+  assert.throws(() => ci.checkRun(latest, '1', 'a'.repeat(40)));
+  assert.doesNotThrow(() => ci.checkRun(latest, '1', head));
 });
 
 test('REST 失败保留状态码以区分缺少分支和没有创建 PR 的权限，写入只执行一次', () => {
