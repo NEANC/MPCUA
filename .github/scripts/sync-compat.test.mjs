@@ -73,6 +73,67 @@ test('只追加实际核实过的标签，规则和镜像同步，重跑保持�
   assert.throws(() => update(next, [policy], [[0, tag]], now));
 });
 
+/** 模拟完整的 Git 标签列表，发行记录按 GitHub 默认的新到旧顺序到达。 */
+function extend(confirmed, tags, current = snapshot) {
+  return update(current, [policy], confirmed.map(t => [0, t]), now, new Map([[policy.repo, tags]]));
+}
+
+test('连续的预发布、正式版与补丁同步扩展附件和镜像，基线落在区间内仍能继续跟踪', () => {
+  const tags = ['v1.0.0-beta.5', 'v1.0.0-beta.6', 'v1.0.0', 'v1.0.1'];
+  const next = extend(['v1.0.1', 'v1.0.0', 'v1.0.0-beta.6'], tags);
+  const rule = { rid: 'Demo', client: 'MXU', from: 'v1.0.0-beta.2', to: 'v1.0.1' };
+  assert.deepEqual(next.projects[0].assets, [{ file: policy.file, ...rule }]);
+  assert.deepEqual(next.projects[0].mirror, [rule]);
+  assert.equal(next.revision, 3);
+  assert.equal(snapshot.projects[0].mirror[0].to, 'v1.0.0-beta.5');
+  const again = extend(['v1.0.2'], [...tags, 'v1.0.2'], next);
+  assert.deepEqual(again.projects[0].mirror, [{ ...rule, to: 'v1.0.2' }]);
+  assert.equal(again.revision, 4);
+});
+
+test('缺号、未确认标签、非标准同版本和缺失的标签证据都不能扩大范围', () => {
+  const baseline = 'v1.0.0-beta.5';
+  for (const [other, between] of [
+    ['v1.0.0-beta.7', []], ['v1.0.0', ['v1.0.0-rc.1']], ['v1.0.0', ['v1.0.0-beta.6']],
+    ['v1.0.0', ['v1.0.0-preview.1']], ['v1.0.0-beta.6', ['1.0.0-beta.6+private']],
+  ]) {
+    const next = extend([other], [baseline, other, ...between]);
+    assert.deepEqual(next.projects[0].assets.map(r => r.to), [baseline, other]);
+    assert.equal(next.projects[0].mirror[1].from, other);
+  }
+  assert.equal(extend(['v1.0.0-beta.6'], [baseline]).projects[0].assets.length, 2);
+});
+
+test('补齐缺口后可以连接已签发的同规则单版，但不能跨越待确认的中间版本', () => {
+  const tags = ['v1.0.0-beta.5', 'v1.0.0-beta.6', 'v1.0.0-beta.7', 'v1.0.0-beta.8'];
+  const first = extend([tags[3], tags[2]], tags);
+  assert.deepEqual(first.projects[0].mirror.map(r => [r.from, r.to]),
+    [['v1.0.0-beta.2', tags[0]], [tags[2], tags[3]]]);
+  const complete = extend([tags[1]], tags, first);
+  assert.deepEqual(complete.projects[0].assets.map(r => [r.from, r.to]), [['v1.0.0-beta.2', tags[3]]]);
+});
+
+test('同版有其他包或缺少成对镜像时不得合并，也不能让模板规则扩展到其他客户端', () => {
+  const tags = ['v1.0.0-beta.5', 'v1.0.0-beta.6'];
+  const multi = structuredClone(snapshot);
+  multi.projects[0].assets.push({ file: 'Demo-{tag}-MFAA.zip', rid: 'Demo', client: 'MFAA', from: tags[0], to: tags[0] });
+  const next = extend([tags[1]], tags, multi);
+  assert.equal(next.projects[0].assets.length, 3);
+  assert.equal(next.projects[0].mirror.length, 2);
+  const split = structuredClone(snapshot);
+  split.projects[0].mirror[0].from = tags[0];
+  assert.equal(extend([tags[1]], tags, split).projects[0].assets.length, 2);
+});
+
+test('已纳入区间的中间版本不会再次提示人工确认', () => {
+  const covered = structuredClone(snapshot);
+  covered.projects[0].assets[0].to = covered.projects[0].mirror[0].to = 'v1.0.0-beta.11';
+  const result = scan(covered, { auto: [policy] }, new Map([[policy.repo, repo]]),
+    () => assert.fail('已覆盖标签不应重查'), now);
+  assert.equal(result.changed, false);
+  assert.doesNotMatch(result.summary, /人工确认/);
+});
+
 test('禁止跨客户端、扩大维护者授权或覆盖既有例外', () => {
   for (const rule of [{ ...policy, client: 'MFAA' }, { ...policy, rid: 'other' }, { ...policy, project: 'different' }]) {
     assert.throws(() => update(snapshot, [rule], [[0, tag]], now));
@@ -120,11 +181,26 @@ test('发布提议须绑定分支头和此前签名，拒绝签入尚未发布�
   const payload = Buffer.from(JSON.stringify(snapshot));
   const envelope = createEnvelope(payload, keys.privateKey, keys.publicKey, null);
   const approved = { head: 'base', changes: [[0, tag]] };
-  const args = [keys.publicKey, [policy], 'base', approved, now];
+  const args = [keys.publicKey, [policy], 'base', approved, now, () => new Map()];
   assert.equal(prepare(payload, envelope, ...args).revision, 3);
   assert.throws(() => prepare(Buffer.from(' ' + payload), envelope, ...args), /未签发/);
   assert.throws(() => prepare(payload, envelope, keys.publicKey, [policy], 'other', approved, now), /分支/);
   assert.throws(() => prepare(payload, envelope, keys.publicKey, [policy], 'base', { head: 'base', changes: [] }, now), /变更/);
+});
+
+test('签名前从上游复核标签，发布前新出现中间标签时不能照旧授权', () => {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const payload = Buffer.from(JSON.stringify(snapshot));
+  const envelope = createEnvelope(payload, privateKey, publicKey, null);
+  const plan = { head: 'base', changes: [[0, 'v1.0.0']] };
+  const rebuild = tags => prepare(payload, envelope, publicKey, [policy], 'base', plan, now,
+    () => new Map([[policy.repo, tags]]));
+  const approved = rebuild(['v1.0.0-beta.5', 'v1.0.0']);
+  assert.deepEqual(approved.projects[0].assets.map(r => r.to), ['v1.0.0']);
+  const changed = rebuild(['v1.0.0-beta.5', 'v1.0.0-rc.1', 'v1.0.0']);
+  assert.deepEqual(changed.projects[0].assets.map(r => r.to), ['v1.0.0-beta.5', 'v1.0.0']);
+  assert.throws(() => prepare(payload, envelope, publicKey, [policy], 'base', plan, now,
+    () => { throw new Error('上游已变更'); }), /上游已变更/);
 });
 
 test('GitHub 发布请求用预期提交同时写入源文件和签名文件', () => {

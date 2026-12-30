@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { inspectEnvelope, publicKeyFromRaw } from './publish-compat.mjs';
-import { candidates, confirm, discover, eligible, packages, update, versionKey } from './sync-compat.mjs';
+import { candidates, confirm, covers, discover, eligible, packages, update, versionKey } from './sync-compat.mjs';
 import { applyReview, findProject, needsReview, requiredFiles, reviewCandidate, trackingPolicy } from './review-candidate.mjs';
 import { authorize, checkTicket, closeTicket, loadTickets, requireOwner, syncTickets } from './review-issues.mjs';
 import { proposeTracking } from './tracking-pr.mjs';
@@ -146,7 +146,7 @@ export function scan(snapshot, config, repos, readEvidence, now = Date.now(), ti
       state = '已跟踪';
       for (const release of repo.releases.nodes) {
         if (release.isDraft || pending.some(item => item.release === release)) continue;
-        const covered = snapshot.projects.some(p => p.repo === name && p.assets?.some(a => a.to === release.tagName));
+        const covered = snapshot.projects.some(p => p.repo === name && p.assets?.some(a => covers(a, release.tagName)));
         if (eligible(snapshot, policy, release.tagName) || (release === latest && !covered)) {
           lines.push([name, release.tagName, '人工确认附件、标签或授权范围'].join(' '));
         }
@@ -173,6 +173,17 @@ export function autoDigest(snapshot, policies, changes, repos) {
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
+/** 发行列表只含最近几版。合并前读取涉及仓库的完整标签名，包括未发布的标签。 */
+function readTags(name) {
+  const body = request(() => {
+    const result = spawnSync('gh', ['api', '--paginate', '--slurp', 'repos/' + name + '/git/matching-refs/tags/'],
+      { encoding: 'utf8', timeout: 15000, maxBuffer: 8 * 1024 * 1024 });
+    if (result.status) result.stdout = '';
+    return result;
+  }, true);
+  return JSON.parse(body).flat().map(item => item.ref.slice('refs/tags/'.length));
+}
+
 /** 自动续签不访问上游。存在新增标签时只复查涉及的仓库。 */
 function checkAuto(snapshot, policies, plan) {
   if (!plan.changes.length) return;
@@ -180,6 +191,7 @@ function checkAuto(snapshot, policies, plan) {
   if (autoDigest(snapshot, policies, plan.changes, releases(names, policies)) !== plan.digest) {
     throw new Error('上游提交或发行附件已变化，请重新扫描');
   }
+  return new Map(names.map(name => [name, readTags(name)]));
 }
 
 /** 上一次明确的客户端仅用作对照，不从旧规则推断新版本的归属。 */
@@ -258,9 +270,11 @@ function verifiedSource(source, envelope, key) {
 }
 
 /** 签名前重新核对分支、签名、策略与标签，不接受扫描任务直接传入整份规则。 */
-export function prepare(source, envelope, key, policies, head, plan, now = Date.now()) {
+export function prepare(source, envelope, key, policies, head, plan, now = Date.now(), recheck = checkAuto) {
   if (head !== plan.head) throw new Error('规则分支已变化，请重新扫描');
-  const next = update(verifiedSource(source, envelope, key), policies, plan.changes, now);
+  const snapshot = verifiedSource(source, envelope, key);
+  const tags = recheck(snapshot, policies, plan);
+  const next = update(snapshot, policies, plan.changes, now, tags);
   if (!next) throw new Error('无可发布变更');
   return next;
 }
@@ -324,12 +338,18 @@ function main(mode) {
   const source = readFileSync('projects.json');
   if (mode === 'publish') {
     const signed = readFileSync('signed.json');
-    verifiedSource(source, signed, key);
+    const published = verifiedSource(source, signed, key);
     if (plan) {
-      const snapshot = inspectEnvelope(readFileSync('current.signed.json'), key).snapshot;
+      const previous = readFileSync('current.signed.json');
+      const { snapshot, payload } = inspectEnvelope(previous, key);
       if (trigger === 'issues') {
         prepareReview(snapshot, head, plan, api, event, attempt, (name, tag) => readCandidate(snapshot, name, tag));
-      } else checkAuto(snapshot, config.auto, plan);
+      } else {
+        const fresh = prepare(payload, previous, key, config.auto, head, plan);
+        if (JSON.stringify(fresh.projects) !== JSON.stringify(published.projects)) {
+          throw new Error('签名后上游标签范围已变化，请重新扫描');
+        }
+      }
     }
     const input = publishInput(process.env.GITHUB_REPOSITORY, head, source, signed);
     const data = graphql('mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', { input });
@@ -345,7 +365,6 @@ function main(mode) {
       next = prepareReview(snapshot, head, plan, api, event, attempt, (name, tag) => readCandidate(snapshot, name, tag));
     } else {
       next = prepare(source, previous, key, config.auto, head, plan);
-      checkAuto(JSON.parse(source), config.auto, plan);
     }
     writeFileSync('projects.json', JSON.stringify(next, null, 2) + '\n');
     return;

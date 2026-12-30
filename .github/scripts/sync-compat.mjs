@@ -28,6 +28,14 @@ export function versionKey(tag) {
   return [major, minor, patch, String(order), serial].map(part => part.padStart(9, '0')).join('.');
 }
 
+/** 区间扩展后原跟踪基线可能已落在区间内部。 */
+export function covers(rule, tag) {
+  const key = versionKey(tag);
+  const from = versionKey(rule.from);
+  const to = versionKey(rule.to);
+  return !!(key && from && to && from <= key && key <= to);
+}
+
 /** 只扩展已经签发的同一项目和同一客户端，旧范围、禁用条目和未知格式不动。 */
 export function eligible(snapshot, policy, tag) {
   const key = versionKey(tag);
@@ -35,7 +43,7 @@ export function eligible(snapshot, policy, tag) {
   if (!key || !baseline || key <= baseline) return;
   const p = snapshot.projects.find(item => item.repo === policy.repo && item.project === policy.project);
   if (!p?.assets || !p.mirror || p.deny?.length) return;
-  const same = r => r.client === policy.client && r.rid === policy.rid && r.to === policy.baseline;
+  const same = r => r.client === policy.client && r.rid === policy.rid && covers(r, policy.baseline);
   if (!p.assets.some(r => same(r) && r.file === policy.file) || !p.mirror.some(same)) return;
   for (const r of [...p.assets, ...p.mirror]) {
     const from = versionKey(r.from);
@@ -105,9 +113,62 @@ export function parsePi(text) {
   }
 }
 
-/** 用受信配置重建增量，只向快照追加单标签规则。临期续签和内容变更共用一次修订。 */
-export function update(snapshot, policies, changes, now = Date.now()) {
+/** 只连接同一小版本内的相邻序号、已核实的转正和相邻补丁。 */
+function adjacent(left, right, tags) {
+  const lo = versionKey(left);
+  const hi = versionKey(right);
+  const [major, minor, patch, stage, serial] = lo.split('.').map(Number);
+  const [nextMajor, nextMinor, nextPatch, nextStage, nextSerial] = hi.split('.').map(Number);
+  if (lo >= hi || major !== nextMajor || minor !== nextMinor || !tags.has(left) || !tags.has(right)) return false;
+  if (patch !== nextPatch && (nextPatch !== patch + 1 || left.includes('-'))) return false;
+  const sameSeries = patch === nextPatch && stage === nextStage;
+  if (sameSeries ? nextSerial !== serial + 1 : nextSerial > 1) return false;
+  for (const tag of tags) {
+    if (tag === left || tag === right) continue;
+    const key = versionKey(tag);
+    if (key && lo < key && key < hi) return false;
+    // Rust 也接受短版本、构建标识和其他预发布名，无法精确排序时保留原边界。
+    if (!key) {
+      const core = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+]|$)/i.exec(tag);
+      if (core && +core[1] === major && +(core[2] ?? 0) === minor
+        && [patch, nextPatch].includes(+(core[3] ?? 0))) return false;
+    }
+  }
+  return true;
+}
+
+/** 附件与镜像必须一一对应。按标签顺序合并，保留历史例外和多包边界。 */
+function mergeRanges(project, policy, names) {
+  const tags = new Set(names);
+  const baseline = versionKey(policy.baseline);
+  const pairs = project.assets.filter(r => versionKey(r.to) >= baseline && r.file === policy.file
+    && r.rid === policy.rid && r.client === policy.client)
+    .sort((a, b) => versionKey(a.from).localeCompare(versionKey(b.from)));
+  const merged = new Set();
+  let last;
+  for (const asset of pairs) {
+    const overlaps = r => versionKey(r.to) >= versionKey(asset.from) && versionKey(r.from) <= versionKey(asset.to);
+    const mirrors = project.mirror.filter(overlaps);
+    const [mirror] = mirrors;
+    if (mirrors.length !== 1 || mirror.from !== asset.from || mirror.to !== asset.to
+      || mirror.rid !== asset.rid || mirror.client !== asset.client || project.assets.some(r => r !== asset && overlaps(r))) {
+      last = null;
+    } else if (last && adjacent(last.asset.to, asset.from, tags)) {
+      last.asset.to = last.mirror.to = asset.to;
+      merged.add(asset);
+      merged.add(mirror);
+    } else {
+      last = { asset, mirror };
+    }
+  }
+  project.assets = project.assets.filter(r => !merged.has(r));
+  project.mirror = project.mirror.filter(r => !merged.has(r));
+}
+
+/** 先逐一授权标签，再据完整标签清单合并。没有清单时只保留精确例外。 */
+export function update(snapshot, policies, changes, now = Date.now(), tags = new Map()) {
   const next = revise(snapshot, now, changes.length);
+  const touched = new Map();
   for (const [index, tag] of changes) {
     const policy = policies[index];
     const p = policy && eligible(next, policy, tag);
@@ -115,6 +176,10 @@ export function update(snapshot, policies, changes, now = Date.now()) {
     const rule = { rid: policy.rid, client: policy.client, from: tag, to: tag };
     p.assets.push({ file: policy.file, ...rule });
     p.mirror.push(rule);
+    touched.set(policy, p);
+  }
+  for (const [policy, project] of touched) {
+    if (tags.has(policy.repo)) mergeRanges(project, policy, tags.get(policy.repo));
   }
   return next;
 }

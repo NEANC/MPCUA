@@ -85,6 +85,31 @@ test('忽略或待确认的版本不会由定时路径自动签发，其他已�
   assert.equal(ci.collectReviews(next, cfg, repos, [], () => [proof])[0].previous, 'MXU');
 });
 
+test('已跟踪项目换客户端、RID 或打包文件时，版本进入人工待办且不会自动写入', () => {
+  const [candidate] = ci.collectReviews(base, { auto: [] }, projects, [], () => [proof]);
+  const { api, event } = click(candidate, '跟踪 · MXU');
+  const { next, review } = ci.decide(base, api, event, '1', () => candidate);
+  const config = { auto: [review.policy] };
+  const changed = { ...proof, files: { ...proof.files, 'tools/install.py': 'f'.repeat(40) } };
+  for (const [suffix, data] of [
+    ['-MFAA', proof],
+    ['', { ...proof, text: proof.text.replace('"Demo"', '"NewRid"') }],
+    ['', changed],
+  ]) {
+    const upstream = structuredClone(repo);
+    const item = upstream.releases.nodes[0];
+    item.tagName = 'v1.2.4';
+    item.releaseAssets.nodes[0].name = 'demo-win-x64-v1.2.4' + suffix + '.zip';
+    const repos = new Map([[repoName, upstream]]);
+    const evidence = { pi: { text: data.text }, f0: { oid: head }, f1: { oid: head }, f2: { oid: data.files['tools/install.py'] } };
+    const result = ci.scan(next, config, repos, () => [evidence]);
+    assert.deepEqual(result.changes, []);
+    const pending = ci.collectReviews(next, config, repos, result.changes, () => [data]);
+    assert.deepEqual(pending.map(c => [c.tag, c.previous]), [['v1.2.4', 'MXU']]);
+    if (suffix) assert.deepEqual(pending[0].clients, ['MFAA']);
+  }
+});
+
 test('签名前重核批准事件、规则分支和长期策略，不能将忽略决定或伪造策略作为发布计划', () => {
   const [c] = ci.collectReviews(base, { auto: [] }, projects, [], () => [proof]);
   const { api, event } = click(c, '跟踪 · MXU');
