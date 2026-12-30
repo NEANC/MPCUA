@@ -2,7 +2,7 @@ import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
-const { revision: baseline } = JSON.parse(await readFile(new URL('../../crates/updater-core/src/compat/builtin.json', import.meta.url), 'utf8'));
+export const { revision: baseline } = JSON.parse(await readFile(new URL('../../crates/updater-core/src/compat/builtin.json', import.meta.url), 'utf8'));
 const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
 
 /** 将程序内置的 32 字节 Ed25519 公钥转换为 Node.js 公钥对象。 */

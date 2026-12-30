@@ -57,6 +57,12 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 
 ### 维护与发布
 
+#### 手动签发 JSON
+
+打开 [兼容规则 JSON · 签发并发布](https://github.com/NEANC/MPCUA/actions/workflows/compat.yml)，点击 **Run workflow**，选择 `master`，勾选 **强制签发并发布** 后运行。仅仓库所有者可操作。工作流直接读取 `compat/projects.json`，不扫描上游、不创建 Issue。签发成功后，正文和签名一起写入 `compat`。
+
+勾选后，若修订号与线上一致，工作流会自动将修订号加一，即使规则没有改动。若已有更高的修订号，则沿用该值。低于线上修订、旧签名损坏或规则格式错误时仍会停止。不勾选时沿用原有流程，需先提交更高修订的正文。
+
 #### 每日自动检查
 
 [同步项目兼容规则](.github/workflows/compat-sync.yml) 从 `master` 每天北京时间 04:17 运行。在 Actions 手动运行时默认仅预览，摘要列出可自动签发和需要确认的版本。勾选发布后才同步待办并签发符合条件的规则。
@@ -110,7 +116,7 @@ CI 取不晚于目标版本的最近变化点。首个起点之前沿用独立�
 
 1. 首次上线前，在 GitHub 建立独立的 `compat` 分支，复制内置基线为分支根目录的 `projects.json`。在受保护的 `compat-signing` 环境中只允许受信的 `master` 发布。将与 [内置公钥](crates/updater-core/src/compat/public-key.bin) 匹配的 Ed25519 私钥以 PKCS#8 DER 的标准 Base64 存入环境密钥 `MPCUA_COMPAT_PRIVATE_KEY`。私钥与 CDK 无关，禁止入库。自建版本需先生成自己的密钥对并把 32 字节原始公钥编入程序。
 2. 每次维护完整快照，递增 `revision`，为 `expires` 设置未来的 UTC 到期时间。使用 `repo` 与 `project` 定位项目。`assets` 只接受已支持的客户端、完整文件名模板和闭区间 `from` / `to`，可选 `rid`。模板支持 `{tag}`、`{os}` 和 `{arch}`。单标签的两个端点须与原始标签一致。版本存在适用的文件名限制时，仅允许列表内的附件。`deny` 优先于允许项。`mirror` 省略时沿用项目接入条件，空列表关闭镜像，非空列表按 RID、客户端和可选版本区间限制。
-3. 从受信主线运行 `cargo run --locked -p updater-core --example verify_compat -- --source projects.json` 核对格式。提交规则后，从 `master` 手动运行 [发布签名兼容规则](.github/workflows/compat.yml)。工作流读取固定提交的纯 JSON，检查修订、到期时间和签名，将签名封装写入 `compat` 分支的 `v1/rules.json`，再核对 Raw 返回的文件。第一次上线先验证远端签名文件，再发布包含对应公钥的更新器。
+3. 从受信主线运行 `cargo run --locked -p updater-core --example verify_compat -- --source projects.json` 核对格式。提交规则后，从 `master` 手动运行 [兼容规则 JSON · 签发并发布](.github/workflows/compat.yml)。工作流读取固定提交的纯 JSON，检查修订、到期时间和签名，将签名封装写入 `compat` 分支的 `v1/rules.json`，再核对 Raw 返回的文件。第一次上线先验证远端签名文件，再发布包含对应公钥的更新器。
 4. 续签、撤销或恢复旧规则都要发布更高修订。撤销时可用 `deny` 明确禁用附件。禁止同修订改内容。仅新增项目例外无需重新发布 EXE。新增客户端、识别方法或安装协议仍需修改程序。
 
 ## MirrorChyan 与 GitHub
