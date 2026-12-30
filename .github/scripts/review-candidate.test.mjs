@@ -176,3 +176,27 @@ test('明确客户端的别名使用 Rust 规则，不能被审批为其他客�
     assert.throws(() => applyReview(snapshot, candidate, 'MXU', now));
   }
 });
+
+test('已有项目缺失镜像范围时，单包和多包均不能生成候选或执行旧审批', () => {
+  const { mirror, ...legacy } = old;
+  for (const project of [legacy, { ...legacy, mirror: null }]) {
+    const blocked = { ...snapshot, projects: [project] };
+    for (const item of [release(name), release(name, 'Demo-win-x64-MFAA.zip')]) {
+      const candidate = reviewCandidate(current, repo, item, proof);
+      assert.equal(reviewCandidate(blocked, repo, item, proof), null);
+      assert.throws(() => applyReview(blocked, candidate, 'MXU', now));
+    }
+  }
+});
+
+test('同仓库项目名仅忽略 ASCII 大小写，保留非 ASCII 字母差异', () => {
+  const upper = { ...structuredClone(old), project: 'Équipe' };
+  const lower = { ...structuredClone(old), project: 'équipe', repo: 'ORG/Demo' };
+  const existing = { ...snapshot, projects: [upper, lower] };
+  const text = JSON.stringify({ ...pi, name: 'éQUIPE' });
+  const candidate = reviewCandidate(existing, repo, release(name), { ...proof, text });
+  const next = applyReview(existing, candidate, 'MXU', now);
+  assert.equal(next.projects.length, 2);
+  assert.deepEqual(next.projects[0], upper);
+  assert.equal(next.projects[1].assets.at(-1).to, tag);
+});

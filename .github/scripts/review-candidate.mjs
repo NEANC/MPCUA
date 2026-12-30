@@ -8,13 +8,18 @@ const aliases = {
   MWU: ['mwu'],
   'MFW-CFA': ['mfw', 'mfwcfa'],
 };
-const requiredFiles = ['.github/workflows/install.yml', '.github/workflows/mirrorchyan_release.yml', 'tools/install.py'];
+export const requiredFiles = ['.github/workflows/install.yml', '.github/workflows/mirrorchyan_release.yml', 'tools/install.py'];
 const oidPattern = /^[0-9a-f]{40}$/;
 
-/** 按 Rust 的仓库和项目身份定位现有规则。 */
-function findProject(snapshot, repo, project) {
-  return snapshot.projects.find(p => p.repo.toLowerCase() === repo.toLowerCase()
-    && p.project.toLowerCase() === project.toLowerCase());
+/** 对齐 Rust 的 ASCII 大小写比较，保留非 ASCII 字母的原始形式。 */
+function asciiLower(value) {
+  return value.replace(/[A-Z]/g, letter => letter.toLowerCase());
+}
+
+/** 按仓库和项目名定位现有规则。 */
+export function findProject(snapshot, repo, project) {
+  return snapshot.projects.find(p => asciiLower(p.repo) === asciiLower(repo)
+    && asciiLower(p.project) === asciiLower(project));
 }
 
 /** 拒绝已覆盖版本和不能安全比较的范围。 */
@@ -23,7 +28,9 @@ function available(snapshot, repo, project, tag) {
   if (!key || /^maa1999\/m9a(-cli)?$/i.test(repo)) return false;
   const existing = findProject(snapshot, repo, project);
   if (!existing) return true;
-  return [...(existing.assets ?? []), ...(existing.mirror ?? []), ...(existing.deny ?? [])].every(rule => {
+  // 缺失镜像列表时 Rust 默认允许全部版本，单版审批无法限定此行为。
+  if (existing.mirror == null) return false;
+  return [...(existing.assets ?? []), ...existing.mirror, ...(existing.deny ?? [])].every(rule => {
     const from = versionKey(rule.from);
     const to = versionKey(rule.to);
     return from && to && (key < from || key > to);
@@ -110,7 +117,7 @@ export function applyReview(snapshot, candidate, client, now = Date.now()) {
   for (const asset of assets) {
     entry.assets.push({ file: template(asset.name, tag), rid, client: asset.client ?? client, from: tag, to: tag });
   }
-  if (mirror && assets.length === 1 && entry.mirror) entry.mirror.push({ rid, client, from: tag, to: tag });
+  if (mirror && assets.length === 1) entry.mirror.push({ rid, client, from: tag, to: tag });
   return next;
 }
 
