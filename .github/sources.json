@@ -1,0 +1,20 @@
+{
+  "watch": [],
+  "auto": [
+    {
+      "repo": "melancholyFishAndWater/MaaAshArms",
+      "id": "R_kgDOUbctXQ",
+      "project": "MaaAshArms",
+      "rid": "MaaAshArms",
+      "client": "MXU",
+      "file": "MaaAshArms-win-x86_64-{tag}.zip",
+      "baseline": "v1.0.0-beta.115",
+      "interface": "assets/interface.json",
+      "files": {
+        ".github/workflows/install.yml": "90f32f4eb6387b9848a7a2190e726d58bb26319c",
+        ".github/workflows/mirrorchyan_release.yml": "7ab90a2f47461bcfd3bcd6e8c8d7805c7be88ccb",
+        "tools/install.py": "9ba5a63394c5c032b7a3626c6492a490c304475f"
+      }
+    }
+  ]
+}
