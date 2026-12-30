@@ -37,6 +37,11 @@ function choices(assets) {
   return marked.includes(null) ? clients.filter(client => !marked.includes(client)) : marked;
 }
 
+/** 普通项目只补足缺失的客户端，已有例外还需复核换端和镜像范围。 */
+export function needsReview(known, assets) {
+  return !!assets?.length && (known || assets.some(asset => asset.client === null));
+}
+
 /** 核对固定提交的 PI 和完整附件列表，仅生成可由维护者确认的候选。 */
 export function reviewCandidate(snapshot, repo, release, proof) {
   const oid = release?.tagCommit?.oid;
@@ -55,7 +60,7 @@ export function reviewCandidate(snapshot, repo, release, proof) {
     || (pi.mirrorchyan_multiplatform != null && typeof pi.mirrorchyan_multiplatform !== 'boolean')
     || !available(snapshot, name, project, tag)) return null;
   const assets = packages(release.releaseAssets);
-  if (!assets?.length) return null;
+  if (!needsReview(!!findProject(snapshot, name, project), assets)) return null;
   const allowed = choices(assets);
   if (!allowed.length) return null;
   return {
@@ -75,7 +80,8 @@ function template(name, tag) {
 /** 重新核对客户端和快照，原子追加本次发行的全部规则。 */
 export function applyReview(snapshot, candidate, client, now = Date.now()) {
   const { repo, project, rid, tag, assets, mirror } = candidate;
-  if (!candidate.clients.includes(client) || !choices(assets).includes(client)
+  if (!needsReview(!!findProject(snapshot, repo, project), assets)
+    || !candidate.clients.includes(client) || !choices(assets).includes(client)
     || !available(snapshot, repo, project, tag)) throw new Error('客户端或版本与现有规则冲突');
   const next = revise(snapshot, now, true);
   let entry = findProject(next, repo, project);
