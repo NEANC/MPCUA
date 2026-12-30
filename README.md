@@ -57,6 +57,21 @@ MaaUpdater v1.0.0 是面向 MaaFramework / MaaPiCli 项目的 Windows x86_64 外
 
 ### 维护与发布
 
+#### 每日自动检查
+
+[同步项目兼容规则](.github/workflows/compat-sync.yml) 从 `master` 每天北京时间 04:17 运行。也可以在 Actions 手动运行，默认仅预览。勾选发布后，符合条件的变更会交给原有签名流程。扫描报告在本次运行的摘要里。
+
+- 扫描合并 MaaFramework README「应用程序」、已签发的项目以及 [sources.json](.github/sources.json) 的 `watch` 列表。每批最多查询 50 个仓库。普通项目只看最近一条发行记录，自动维护的项目检查最近 12 条，包含预发布。长期停用后需人工核查更早的遗漏版本。
+- 扫描最多运行 2 分钟。没有新规则且距离到期超过 30 天时，不启动 Rust 构建、签名或发布。工作流不下载发行包，不执行外部仓库的代码，不使用 CDK。
+- 新项目、仓库更名、打包文件变化、多个候选包或 RID 变化需人工核实。首次只允许 MaaAshArms 延续已审核的 MXU 绑定。M9A 与 m9a-cli 保留已有分仓规则。上游从列表消失不会删除已有规则。
+- 自动扩展要求仓库名与 ID、项目声明、RID、打包文件 Git 对象、唯一 Windows x64 附件名及其 SHA-256 均符合策略。只按已核实的原始标签追加 `from == to` 的附件和镜像记录。临期时将有效期续至检查日起 365 天，合并变更只递增一次修订号。
+
+维护自动策略时，先手动发布已验证的基线，再在 `master` 的 `.github/sources.json` 中配置 `auto`。将 `baseline` 设为已签发的附件与镜像规则的共同结束标签。用 `gh api repos/OWNER/REPO --jq .node_id` 查看仓库 ID，用 `git rev-parse TAG:路径` 在对应上游仓库核对打包文件的 Git 对象。脚本或工作流有变化时，先核实实际输出再更新这些值。
+
+自动任务只接受与上一版签名正文逐字节一致的 `compat/projects.json`。存在未签发的手动修改时，先走下面的手动流程。发布时同时提交源文件和签名文件，若扫描后分支已变化，放弃本次写入。Raw 验证成功后，jsDelivr 缓存滞后只产生警告，无需重复签发。
+
+#### 手动维护
+
 1. 首次上线前，在 GitHub 建立独立的 `compat` 分支，复制内置基线为分支根目录的 `projects.json`。在受保护的 `compat-signing` 环境中只允许受信的 `master` 发布。将与 [内置公钥](crates/updater-core/src/compat/public-key.bin) 匹配的 Ed25519 私钥以 PKCS#8 DER 的标准 Base64 存入环境密钥 `MPCUA_COMPAT_PRIVATE_KEY`。私钥与 CDK 无关，禁止入库。自建版本需先生成自己的密钥对并把 32 字节原始公钥编入程序。
 2. 每次维护完整快照，递增 `revision`，为 `expires` 设置未来的 UTC 到期时间。使用 `repo` 与 `project` 定位项目。`assets` 只接受已支持的客户端、完整文件名模板和闭区间 `from` / `to`，可选 `rid`。模板支持 `{tag}`、`{os}` 和 `{arch}`。单标签的两个端点须与原始标签一致。版本存在适用的文件名限制时，仅允许列表内的附件。`deny` 优先于允许项。`mirror` 省略时沿用项目接入条件，空列表关闭镜像，非空列表按 RID、客户端和可选版本区间限制。
 3. 从受信主线运行 `cargo run --locked -p updater-core --example verify_compat -- --source projects.json` 核对格式。提交规则后，从 `master` 手动运行 [发布签名兼容规则](.github/workflows/compat.yml)。工作流读取固定提交的纯 JSON，检查修订、到期时间和签名，将签名封装写入 `compat` 分支的 `v1/rules.json`，再核对 Raw 返回的文件。第一次上线先验证远端签名文件，再发布包含对应公钥的更新器。

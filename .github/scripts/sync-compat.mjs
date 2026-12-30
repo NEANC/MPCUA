@@ -20,7 +20,7 @@ function versionKey(tag) {
 }
 
 /** 只扩展已经签发的同一项目和同一客户端，旧范围、禁用条目和未知格式不动。 */
-function eligible(snapshot, policy, tag) {
+export function eligible(snapshot, policy, tag) {
   const key = versionKey(tag);
   const baseline = versionKey(policy.baseline);
   if (!key || !baseline || key <= baseline) return;
@@ -45,8 +45,7 @@ export function candidates(snapshot, policy, repo) {
     const { nodes, totalCount } = r.releaseAssets;
     if (nodes.length !== totalCount) return false;
     const packages = nodes.filter(a => /\.(zip|7z)$/i.test(a.name)
-      && /(?:^|[^a-z0-9])(?:win64|x86[-_]64|amd64|x64)(?:[^a-z0-9]|$)/i.test(a.name)
-      && !/(?:linux|macos|osx|android|darwin)/i.test(a.name));
+      && !/(?:^|[^a-z0-9])(?:linux|macos|osx|android|darwin|arm64|aarch64)(?:[^a-z0-9]|$)/i.test(a.name));
     return packages.length === 1 && packages[0].name === policy.file.replace('{tag}', r.tagName)
       && /^sha256:[\da-f]{64}$/.test(packages[0].digest);
   });

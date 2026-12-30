@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { createEnvelope } from './publish-compat.mjs';
+import { scan, prepare, publishInput, request } from './compat-ci.mjs';
 import { discover, candidates, confirm, update } from './sync-compat.mjs';
 
 const policy = {
@@ -98,4 +101,69 @@ test('相同版本按 alpha、beta、rc、正式版排序，遇到人工换端�
   assert.equal(next.projects[0].assets.length, 3);
   next.projects[0].mirror[2].client = 'MFAA';
   assert.throws(() => update(next, [policy], [[0, 'v1.0.1']], now));
+});
+
+test('扫描只为新标签读取证据，首轮按签名源提议，重跑无需证据和发布', () => {
+  const config = { auto: [policy], watch: [] };
+  const reports = new Map([['org/demo', repo], ['new/app', { ...repo, nameWithOwner: 'new/app', id: 'R_999' }]]);
+  const result = scan(snapshot, config, reports, () => [evidence], now);
+  assert.deepEqual(result.changes, [[0, tag]]);
+  assert.match(result.summary, /new\/app/);
+  assert.match(result.summary, /人工/);
+  const again = scan(update(snapshot, [policy], result.changes, now), config, reports, () => assert.fail('不应请求构建证据'), now);
+  assert.deepEqual(again.changes, []);
+  assert.equal(again.changed, false);
+});
+
+test('发布提议须绑定分支头和此前签名，拒绝签入尚未发布的手工改动', () => {
+  const keys = generateKeyPairSync('ed25519');
+  const payload = Buffer.from(JSON.stringify(snapshot));
+  const envelope = createEnvelope(payload, keys.privateKey, keys.publicKey, null);
+  const approved = { head: 'base', changes: [[0, tag]] };
+  const args = [keys.publicKey, [policy], 'base', approved, now];
+  assert.equal(prepare(payload, envelope, ...args).revision, 3);
+  assert.throws(() => prepare(Buffer.from(' ' + payload), envelope, ...args), /未签发/);
+  assert.throws(() => prepare(payload, envelope, keys.publicKey, [policy], 'other', approved, now), /分支/);
+  assert.throws(() => prepare(payload, envelope, keys.publicKey, [policy], 'base', { head: 'base', changes: [] }, now), /变更/);
+});
+
+test('GitHub 发布请求用预期提交同时写入源文件和签名文件', () => {
+  const files = publishInput('org/updater', 'base', Buffer.from('data'), Buffer.from('signed'));
+  assert.equal(files.expectedHeadOid, 'base');
+  assert.deepEqual(files.branch, { repositoryNameWithOwner: 'org/updater', branchName: 'compat' });
+  assert.deepEqual(files.fileChanges.additions.map(f => [f.path, Buffer.from(f.contents, 'base64').toString()]),
+    [['projects.json', 'data'], ['v1/rules.json', 'signed']]);
+});
+
+test('同批发布中一个标签正常时，摘要仍须单列较早的异常附件', () => {
+  const broken = { ...release, tagName: 'v1.0.0-beta.8', releaseAssets: { nodes: [], totalCount: 0 } };
+  const upstream = { ...repo, releases: { nodes: [release, broken] } };
+  const result = scan(snapshot, { auto: [policy] }, new Map([['org/demo', upstream]]), () => [evidence], now);
+  assert.deepEqual(result.changes, [[0, tag]]);
+  assert.match(result.summary, /v1\.0\.0-beta\.8.*人工确认/);
+});
+
+test('不明的第二份 ZIP 或修改过的客户端构建文件只生成报告', () => {
+  const ambiguous = { ...release, releaseAssets: { nodes: [asset, { name: 'Demo-MFAA.zip' }], totalCount: 2 } };
+  for (const item of [ambiguous, release]) {
+    const upstream = { ...repo, releases: { nodes: [item] } };
+    const result = scan(snapshot, { auto: [policy] }, new Map([['org/demo', upstream]]),
+      () => [item === release ? { ...evidence, f1: null } : evidence], now);
+    assert.deepEqual(result.changes, []);
+    assert.equal(result.changed, false);
+    assert.match(result.summary, /人工确认/);
+  }
+});
+
+test('只读连接断开最多补一次，写入、限流和超时不重试', () => {
+  const eof = { status: 1, stderr: 'Get "https://api.github.com": EOF\n', stdout: '' };
+  const ok = { status: 0, stdout: 'data' };
+  const limited = { status: 1, stderr: 'HTTP 403' };
+  const timeout = { status: null, error: { code: 'ETIMEDOUT' } };
+  const read = [eof, ok];
+  assert.equal(request(() => read.shift(), true), 'data');
+  for (const [first, second, retry] of [[eof, ok, false], [limited, ok, true], [timeout, ok, true], [eof, eof, true]]) {
+    const replies = [first, second, ok];
+    assert.throws(() => request(() => replies.shift(), retry), /GitHub/);
+  }
 });
