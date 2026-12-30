@@ -89,6 +89,8 @@ export function eligible(snapshot, policy, tag) {
     const from = versionKey(r.from);
     const to = versionKey(r.to);
     if (!from || !to || (from <= key && key <= to)) return;
+    // 在新基线之前结束的单版例外只保留原授权，不再阻断新一段。
+    if (to < baseline) continue;
     if (to > baseline && (r.rid !== active.rid || r.client !== active.client || (r.file && r.file !== active.file))) return;
     const historical = policyAt(policy, r.from, points);
     if (historical && r.rid === historical.rid && (!r.file || r.file === historical.file)

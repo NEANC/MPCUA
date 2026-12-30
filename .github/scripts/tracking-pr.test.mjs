@@ -144,6 +144,22 @@ test('更换 RID 和附件模板时历史版本仍使用此前的声明', () => 
   assert.equal(policyAt(source, 'v1.2.4').file, 'New-{tag}.zip');
 });
 
+test('单版换端只阻断旧策略，重新确认跟踪后可以在例外之后继续', () => {
+  const original = { ...identity, changes: [start, current] };
+  const mirror = [start, current, { from: 'v1.2.4', client: 'MFAA' }, { from: 'v1.2.5', client: 'MXU' }]
+    .map(r => ({ ...r, to: r.from, rid: 'Demo' }));
+  const snapshot = { revision: 4, projects: [{ repo: policy.repo, project: policy.project, mirror,
+    assets: mirror.map(r => ({ ...r, file: policy.file })) }] };
+  const tags = new Map([[policy.repo, ['v1.2.3', 'v1.2.4', 'v1.2.5', 'v1.2.6']]]);
+  const extend = source => update(snapshot, [source], [[0, 'v1.2.6']], Date.now(), tags);
+  assert.throws(() => extend(original), /范围/);
+  const state = fixture([original]);
+  tracking.proposeTracking(state.api, { ...policy, baseline: 'v1.2.5' }, 13, master);
+  const next = extend(state.sources.auto[0]);
+  assert.deepEqual(next.projects[0].mirror, [...mirror.slice(0, 3), { ...mirror[3], to: 'v1.2.6' }]);
+  assert.deepEqual(next.projects[0].assets[2], snapshot.projects[0].assets[2]);
+});
+
 test('同版或逆序跟踪选择不能重写已生效的变化点', () => {
   for (const from of ['v1.2.3', 'v1.2.4']) {
     const state = fixture([{ ...identity, changes: [start, { from, client: 'PiCLI' }] }]);
