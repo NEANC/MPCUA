@@ -1,7 +1,28 @@
 import { asciiLower } from './review-candidate.mjs';
+import { changePoints, versionKey } from './sync-compat.mjs';
 
 const repo = 'NEANC/MPCUA';
 const path = '.github/sources.json';
+
+/** 新的跟踪审批只能向前推进。打包证据变化时保留起点和旧 RID 的归属。 */
+function extendPolicy(previous, policy) {
+  const { baseline, client, ...source } = policy;
+  const points = previous ? changePoints(previous) : [];
+  const last = points.at(-1);
+  if (last && versionKey(baseline) <= versionKey(previous.baseline ?? last.from)) {
+    throw new Error('跟踪基线必须比已核实的起点更新');
+  }
+  if (last && last.client === client && last.rid === policy.rid && last.file === policy.file) {
+    source.baseline = baseline;
+  } else {
+    points.push({ from: baseline, client, rid: policy.rid, file: policy.file });
+  }
+  source.changes = points.map(({ from, client, rid, file }) => ({
+    from, client, ...(rid !== source.rid && { rid }), ...(file !== source.file && { file }),
+  }));
+  changePoints(source);
+  return source;
+}
 
 /** 同名项目、仓库地址和稳定 ID 必须指向唯一的原策略。 */
 function updateSources(source, policy) {
@@ -11,8 +32,9 @@ function updateSources(source, policy) {
   const [previous] = matches;
   if (matches.length > 1 || (previous && (previous.repo !== policy.repo || previous.id !== policy.id
     || previous.project !== policy.project))) throw new Error('跟踪策略身份冲突');
-  if (previous) config.auto[config.auto.indexOf(previous)] = policy;
-  else config.auto.push(policy);
+  const next = extendPolicy(previous, policy);
+  if (previous) config.auto[config.auto.indexOf(previous)] = next;
+  else config.auto.push(next);
   return JSON.stringify(config, null, 2) + '\n';
 }
 
