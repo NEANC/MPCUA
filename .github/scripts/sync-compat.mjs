@@ -11,7 +11,7 @@ export function discover(doc, known) {
 }
 
 /** 仅自动处理标准三段版本及有序预发布，特殊标签留给人工核实。 */
-function versionKey(tag) {
+export function versionKey(tag) {
   const match = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:-(alpha|beta|rc)\.(0|[1-9]\d{0,8}))?$/.exec(tag);
   if (!match) return null;
   const [, major, minor, patch, channel = 'stable', serial = '0'] = match;
@@ -55,26 +55,27 @@ export function candidates(snapshot, policy, repo) {
 export function confirm(policy, evidence) {
   const ids = Object.values(policy.files);
   if (!ids.length || !ids.every((oid, i) => evidence?.['f' + i]?.oid === oid)) return false;
-  const text = evidence.pi?.text;
-  if (!text || text.length > 256 * 1024) return false;
+  const pi = parsePi(evidence.pi?.text);
+  return pi?.name === policy.project && pi.mirrorchyan_rid === policy.rid
+    && pi.github === 'https://github.com/' + policy.repo && pi.mirrorchyan_multiplatform === true;
+}
+
+/** 按 JSONC 读取项目声明，限制标签中的声明大小。 */
+export function parsePi(text) {
+  if (!text || text.length > 256 * 1024) return null;
   try {
     // 跳过字符串中的注释符，保留 GitHub URL 和带引号的项目名。
-    const json = text.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, s => s.startsWith('"') ? s : ' ')
+    const json = text.replace(/^\uFEFF+/, '').replace(/"(?:[^"\\]|\\.)*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, s => s.startsWith('"') ? s : ' ')
       .replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, s => s === ',' ? '' : s);
-    const pi = JSON.parse(json);
-    return pi.name === policy.project && pi.mirrorchyan_rid === policy.rid
-      && pi.github === 'https://github.com/' + policy.repo && pi.mirrorchyan_multiplatform === true;
+    return JSON.parse(json);
   } catch {
-    return false;
+    return null;
   }
 }
 
 /** 用受信配置重建增量，只向快照追加单标签规则。临期续签和内容变更共用一次修订。 */
 export function update(snapshot, policies, changes, now = Date.now()) {
-  const day = 86400000;
-  const renew = Date.parse(snapshot.expires) <= now + 30 * day;
-  if (!renew && !changes.length) return null;
-  const next = structuredClone(snapshot);
+  const next = revise(snapshot, now, changes.length);
   for (const [index, tag] of changes) {
     const policy = policies[index];
     const p = policy && eligible(next, policy, tag);
@@ -83,6 +84,15 @@ export function update(snapshot, policies, changes, now = Date.now()) {
     p.assets.push({ file: policy.file, ...rule });
     p.mirror.push(rule);
   }
+  return next;
+}
+
+/** 单版审批和自动同步沿用同一份修订与续签规则。 */
+export function revise(snapshot, now, hasChanges) {
+  const day = 86400000;
+  const renew = Date.parse(snapshot.expires) <= now + 30 * day;
+  if (!renew && !hasChanges) return null;
+  const next = structuredClone(snapshot);
   if (renew) next.expires = new Date(now + 365 * day).toISOString();
   next.revision++;
   return next;
