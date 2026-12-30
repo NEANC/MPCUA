@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { inspectEnvelope, publicKeyFromRaw } from './publish-compat.mjs';
-import { candidates, confirm, covers, discover, eligible, packages, update, versionKey } from './sync-compat.mjs';
+import { candidates, confirm, covers, discover, eligible, packages, policyAt, update, versionKey } from './sync-compat.mjs';
 import { applyReview, findProject, needsReview, requiredFiles, reviewCandidate, trackingPolicy } from './review-candidate.mjs';
 import { authorize, checkTicket, closeTicket, loadTickets, requireOwner, syncTickets } from './review-issues.mjs';
 import { proposeTracking } from './tracking-pr.mjs';
@@ -129,7 +129,7 @@ export function scan(snapshot, config, repos, readEvidence, now = Date.now(), ti
   pending.forEach(({ policy, index, release }, i) => {
     const ok = confirm(policy, proofs[i]);
     if (ok) changes.push([index, release.tagName]);
-    lines.push([policy.repo, release.tagName, ok ? '已核实 ' + policy.client : '人工确认打包配置或 RID'].join(' '));
+    lines.push([policy.repo, release.tagName, ok ? '已核实 ' + policyAt(policy, release.tagName).client : '人工确认打包配置或 RID'].join(' '));
   });
   for (const [name, repo] of repos) {
     const latest = repo?.releases.nodes.find(r => !r.isDraft);
@@ -217,7 +217,7 @@ export function collectReviews(snapshot, config, repos, changes, readProofs) {
     for (const release of repo.releases.nodes) {
       const tag = release.tagName;
       if (release.isDraft || !release.tagCommit || !versionKey(tag)
-        || (policy && versionKey(tag) <= versionKey(policy.baseline))
+        || (policy && versionKey(tag) <= versionKey(policy.baseline ?? policy.changes.at(-1).from))
         || changes.some(([i, t]) => config.auto[i].repo === name && t === tag)
         || !needsReview(known, packages(release.releaseAssets))) continue;
       pending.push({ repo, release });

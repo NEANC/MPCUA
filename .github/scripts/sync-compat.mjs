@@ -36,22 +36,65 @@ export function covers(rule, tag) {
   return !!(key && from && to && from <= key && key <= to);
 }
 
-/** 只扩展已经签发的同一项目和同一客户端，旧范围、禁用条目和未知格式不动。 */
+/** 旧审批携带单个基线。维护配置只按版本递增记录变化，历史 RID 和模板可单独保留。 */
+export function changePoints(policy) {
+  const points = 'changes' in policy ? policy.changes : [{ from: policy.baseline, client: policy.client }];
+  if (!Array.isArray(points) || !points.length || ('changes' in policy && 'client' in policy)) {
+    throw new Error('客户端变化点格式无效');
+  }
+  const result = [];
+  for (const point of points) {
+    const prev = result.at(-1);
+    const item = { rid: policy.rid, file: policy.file, ...point };
+    if (!versionKey(item.from) || !clients.includes(item.client)
+      || Object.keys(item).some(k => !['from', 'client', 'rid', 'file'].includes(k))
+      || (prev && (versionKey(prev.from) >= versionKey(item.from)
+        || (prev.client === item.client && prev.rid === item.rid && prev.file === item.file)))) {
+      throw new Error('客户端变化点重复、顺序或格式无效');
+    }
+    result.push(item);
+  }
+  return result;
+}
+
+/** 只推断待核实的身份，不为指定版本授予镜像权限。 */
+export function policyAt(policy, tag, points = changePoints(policy)) {
+  const key = versionKey(tag);
+  const point = key && points.findLast(p => versionKey(p.from) <= key);
+  if (!point) return;
+  return { ...policy, ...point, baseline: policy.baseline ?? point.from };
+}
+
+/** 每次换端都要有已签发的附件和镜像支持，不能用新策略改写已发布的历史。 */
+function anchored(project, policy, tag) {
+  const matches = r => r.rid === policy.rid && r.client === policy.client && covers(r, tag);
+  return project.assets.some(r => r.file === policy.file && matches(r)) && project.mirror.some(matches);
+}
+
+/** 仅当前跟踪的打包证据能扩展最新一段。历史区间保持封闭。 */
 export function eligible(snapshot, policy, tag) {
   const key = versionKey(tag);
-  const baseline = versionKey(policy.baseline);
+  const points = changePoints(policy);
+  const last = points.at(-1);
+  const active = policyAt(policy, tag, points);
+  const baseline = versionKey(active?.baseline);
   if (!key || !baseline || key <= baseline) return;
+  if (active.from !== last.from || baseline < versionKey(last.from)
+    || active.rid !== policy.rid || active.file !== policy.file) return;
   const p = snapshot.projects.find(item => item.repo === policy.repo && item.project === policy.project);
   if (!p?.assets || !p.mirror || p.deny?.length) return;
-  const same = r => r.client === policy.client && r.rid === policy.rid && covers(r, policy.baseline);
-  if (!p.assets.some(r => same(r) && r.file === policy.file) || !p.mirror.some(same)) return;
+  if (points.some(point => !anchored(p, point, point.from))
+    || (active.baseline !== last.from && !anchored(p, active, active.baseline))) return;
   for (const r of [...p.assets, ...p.mirror]) {
     const from = versionKey(r.from);
     const to = versionKey(r.to);
     if (!from || !to || (from <= key && key <= to)) return;
-    if (to > baseline && (r.rid !== policy.rid || r.client !== policy.client || (r.file && r.file !== policy.file))) return;
+    if (to > baseline && (r.rid !== active.rid || r.client !== active.client || (r.file && r.file !== active.file))) return;
+    const historical = policyAt(policy, r.from, points);
+    if (historical && r.rid === historical.rid && (!r.file || r.file === historical.file)
+      && r.client !== historical.client) return;
   }
-  return p;
+  return { project: p, active };
 }
 
 /** 与 Rust provider 使用相同的词元和别名，排除补丁、源码与其他平台。 */
@@ -84,10 +127,12 @@ export function packages({ nodes, totalCount }) {
 export function candidates(snapshot, policy, repo) {
   if (!repo || repo.isArchived || repo.isPrivate || repo.id !== policy.id || repo.nameWithOwner !== policy.repo) return [];
   return repo.releases.nodes.filter(r => {
-    if (r.isDraft || !r.tagCommit || !eligible(snapshot, policy, r.tagName)) return false;
+    if (r.isDraft || !r.tagCommit) return false;
+    const match = eligible(snapshot, policy, r.tagName);
+    if (!match) return false;
     const assets = packages(r.releaseAssets);
     return assets?.length === 1 && assets[0].name === policy.file.replace('{tag}', r.tagName)
-      && (assets[0].client === null || assets[0].client === policy.client);
+      && (assets[0].client === null || assets[0].client === match.active.client);
   });
 }
 
@@ -171,15 +216,16 @@ export function update(snapshot, policies, changes, now = Date.now(), tags = new
   const touched = new Map();
   for (const [index, tag] of changes) {
     const policy = policies[index];
-    const p = policy && eligible(next, policy, tag);
-    if (!p) throw new Error('提议超出已签发的规则范围或与现有规则冲突');
-    const rule = { rid: policy.rid, client: policy.client, from: tag, to: tag };
-    p.assets.push({ file: policy.file, ...rule });
-    p.mirror.push(rule);
-    touched.set(policy, p);
+    const match = policy && eligible(next, policy, tag);
+    if (!match) throw new Error('提议超出已签发的规则范围或与现有规则冲突');
+    const { project, active } = match;
+    const rule = { rid: active.rid, client: active.client, from: tag, to: tag };
+    project.assets.push({ file: active.file, ...rule });
+    project.mirror.push(rule);
+    touched.set(policy, match);
   }
-  for (const [policy, project] of touched) {
-    if (tags.has(policy.repo)) mergeRanges(project, policy, tags.get(policy.repo));
+  for (const { project, active } of touched.values()) {
+    if (tags.has(active.repo)) mergeRanges(project, active, tags.get(active.repo));
   }
   return next;
 }

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createEnvelope } from './publish-compat.mjs';
 import { scan, prepare, publishInput, request } from './compat-ci.mjs';
-import { discover, candidates, confirm, update } from './sync-compat.mjs';
+import { discover, candidates, changePoints, confirm, policyAt, update } from './sync-compat.mjs';
 
 const policy = {
   repo: 'org/demo', id: 'R_123', project: 'Demo', rid: 'Demo', client: 'MXU',
@@ -28,6 +29,72 @@ const evidence = {
   pi: { text: '{ // config\n "name":"Demo", "github":"https://github.com/org/demo", "mirrorchyan_rid":"Demo", "mirrorchyan_multiplatform":true, }' },
   f0: { oid: 'abc' }, f1: { oid: 'def' },
 };
+
+/** 用固定历史变化点校验旧客户端基线，后续跟踪 PR 可以独立添加新变化点。 */
+function sharedRid() {
+  const current = JSON.parse(readFileSync(new URL('../../crates/updater-core/src/compat/builtin.json', import.meta.url)));
+  const source = {
+    project: 'MaaAshArms', repo: 'melancholyFishAndWater/MaaAshArms', rid: 'MaaAshArms',
+    file: 'MaaAshArms-win-x86_64-{tag}.zip',
+    changes: [{ from: 'v1.0.0-beta.105', client: 'MFAA' }, { from: 'v1.0.0-beta.111', client: 'MXU' }],
+  };
+  return { current, source };
+}
+
+test('维护配置中的变化点按版本严格递增，最后一段使用当前 RID 和模板', () => {
+  const config = JSON.parse(readFileSync(new URL('../sources.json', import.meta.url)));
+  for (const source of config.auto) {
+    assert.ok(source.changes?.length);
+    const latest = changePoints(source).at(-1);
+    const current = policyAt(source, latest.from);
+    assert.equal(current.rid, source.rid);
+    assert.equal(current.file, source.file);
+  }
+});
+
+test('共享 RID 按数值版本选择最近的变化点，首个标记前不推断，发布物保持旧格式', () => {
+  const { current, source } = sharedRid();
+  assert.equal(policyAt(source, 'v1.0.0-beta.104'), undefined);
+  assert.equal(policyAt(source, 'v1.0.0-beta.110').client, 'MFAA');
+  assert.equal(policyAt(source, 'v1.0.0-beta.111').client, 'MXU');
+  const tags = ['v1.0.0-beta.115', 'v1.0.0-beta.116', 'v1.0.0', 'v1.0.1'];
+  const next = update(current, [source], tags.slice(1).reverse().map(t => [0, t]), now, new Map([[source.repo, tags]]));
+  const expected = structuredClone(current);
+  expected.revision++;
+  const maa = expected.projects.find(p => p.repo === source.repo);
+  for (const rules of [maa.assets, maa.mirror]) rules.find(r => r.from === 'v1.0.0-beta.111').to = 'v1.0.1';
+  assert.deepEqual(next, expected);
+});
+
+test('变化点缺少已签发依据、跨越已有 UI 或有歧义时不得续签该项目', () => {
+  const { current, source } = sharedRid();
+  const start = { from: 'v1.0.0-beta.105', client: 'MFAA' };
+  const switchUi = { from: 'v1.0.0-beta.111', client: 'MXU' };
+  for (const changes of [
+    [], [switchUi, start], [start, start, switchUi], [{ ...start, client: 'unknown' }, switchUi],
+    [start, switchUi, { ...switchUi, from: 'v1.0.0-beta.112' }],
+    [start, { ...switchUi, from: 'v1.0.0-beta.110' }], [start, { ...switchUi, from: 'v1.0.0-beta.112' }],
+    [start, switchUi, { from: 'v1.0.0-beta.116', client: 'MWU' }],
+    [{ ...start, to: 'v1.0.0-beta.110' }, switchUi],
+  ]) {
+    assert.throws(() => update(current, [{ ...source, changes }], [[0, 'v1.0.0']], now), /变化点|范围/);
+  }
+});
+
+test('更新器已签发新 UI 的首版后，只有跟踪配置确认该切换才可继续延伸', () => {
+  const { current, source } = sharedRid();
+  const p = current.projects.find(item => item.repo === source.repo);
+  const next = { from: 'v1.0.0-beta.116', client: 'MWU' };
+  const rule = { ...next, to: next.from, rid: source.rid };
+  p.mirror.push(rule);
+  p.assets.push({ file: source.file, ...rule });
+  assert.throws(() => update(current, [source], [[0, 'v1.0.0']], now), /范围/);
+  const tracked = { ...source, changes: [...source.changes, next] };
+  const result = update(current, [tracked], [[0, 'v1.0.0']], now, new Map([[source.repo, [next.from, 'v1.0.0']]]));
+  const published = result.projects.find(item => item.repo === source.repo);
+  assert.deepEqual(published.mirror.at(-1), { ...rule, to: 'v1.0.0' });
+  assert.equal(published.mirror.at(-2).to, 'v1.0.0-beta.115');
+});
 
 test('仅提取应用程序项目主链接，去重并保留未收录的存量仓库', () => {
   const doc = '### 工具\n- [t](https://github.com/not/here)\n### 应用程序\r\n- [A](https://github.com/app/one) [x](https://github.com/not/primary)\n- [a](https://github.com/App/One)\n- [y](https://evil.test/bad/repo)\n## 更多\n- [b](https://github.com/not/b)';
