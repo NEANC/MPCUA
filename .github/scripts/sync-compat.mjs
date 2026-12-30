@@ -61,7 +61,7 @@ export function packages({ nodes, totalCount }) {
     const arm = has(['arm64', 'aarch64']);
     const otherArch = arm || has(['x86', 'i386', 'i686', 'win32']);
     if ((windows && other) || (x64 && otherArch)) return null;
-    if (other || arm) continue;
+    if (other || arm || (windows && otherArch)) continue;
     const marked = clients.filter(client => has(aliases[client]));
     if (!windows || !x64 || marked.length > 1 || !/\.zip$/i.test(name)
       || /[\/\\:{}\p{Cc}]/u.test(name) || name.trim() !== name || !/^sha256:[a-f0-9]{64}$/.test(digest)) return null;

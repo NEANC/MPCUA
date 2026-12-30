@@ -118,6 +118,19 @@ test('REST 失败保留状态码以区分缺少分支和没有创建 PR 的权�
   assert.equal(errors.length, 0);
 });
 
+test('同版独立的 Windows 32 位包不影响 x64 审批，混合标记的包仍然拒绝', () => {
+  const upstream = structuredClone(repo);
+  const assets = upstream.releases.nodes[0].releaseAssets;
+  assets.totalCount = 2;
+  const check = name => {
+    assets.nodes[1] = { ...assets.nodes[0], name };
+    return ci.collectReviews(base, { auto: [] }, new Map([[repoName, upstream]]), [], () => [proof]);
+  };
+  assert.equal(check('Demo-win-x86.zip')[0]?.assets.length, 1);
+  assert.equal(check('Demo-win-i686.zip')[0]?.assets.length, 1);
+  assert.deepEqual(check('Demo-win-x64-x86.zip'), []);
+});
+
 test('同版全明确多包只需按文件名确认，规则逐包保留且不开放公共 RID', () => {
   const many = structuredClone(repo);
   const assets = many.releases.nodes[0].releaseAssets;
