@@ -131,19 +131,35 @@ test('同版独立的 Windows 32 位包不影响 x64 审批，混合标记的包
   assert.deepEqual(check('Demo-win-x64-x86.zip'), []);
 });
 
-test('同版全明确多包只需按文件名确认，规则逐包保留且不开放公共 RID', () => {
+test('普通项目的单包和多包都能按文件名识别时跳过审批和源码查询', () => {
+  for (const labels of [['MXU'], ['MFAA', 'MXU']]) {
+    const normal = structuredClone(repo);
+    const assets = normal.releases.nodes[0].releaseAssets;
+    assets.nodes = labels.map(c => ({ ...assets.nodes[0], name: 'demo-win-x64-v1.2.3-' + c + '.zip' }));
+    assets.totalCount = labels.length;
+    const repos = new Map([[repoName, normal]]);
+    const unused = () => assert.fail('通用包无需读取构建证据');
+    const report = ci.scan(base, { auto: [] }, repos, unused);
+    assert.deepEqual(report.changes, []);
+    assert.doesNotMatch(report.summary, /人工确认/);
+    assert.deepEqual(ci.collectReviews(base, { auto: [] }, repos, [], unused), []);
+  }
+});
+
+test('已收录的特殊项目转为全明确多包时继续确认，不开放公共 RID', () => {
+  const known = { ...base, projects: [{ repo: repoName, project: 'demo', assets: [], mirror: [], deny: [] }] };
   const many = structuredClone(repo);
   const assets = many.releases.nodes[0].releaseAssets;
   assets.nodes = ['MFAA', 'MXU'].map(client => ({ ...assets.nodes[0], name: 'demo-win-x64-v1.2.3-' + client + '.zip' }));
   assets.totalCount = 2;
-  const [c] = ci.collectReviews(base, { auto: [] }, new Map([[repoName, many]]), [], () => [proof]);
+  const [c] = ci.collectReviews(known, { auto: [] }, new Map([[repoName, many]]), [], () => [proof]);
   const { api, event } = click(c, '本版 · 按文件名');
   assert.match(event.issue.body, /本版 · 按文件名/);
-  const { next } = ci.decide(base, api, event, '1', () => c);
+  const { next } = ci.decide(known, api, event, '1', () => c);
   assert.deepEqual(next.projects[0].assets.map(a => a.client), ['MFAA', 'MXU']);
   assert.deepEqual(next.projects[0].mirror, []);
   const wrong = click(c, '本版 · MXU');
-  assert.throws(() => ci.decide(base, wrong.api, wrong.event, '1', () => c));
+  assert.throws(() => ci.decide(known, wrong.api, wrong.event, '1', () => c));
 });
 
 test('审批对象过期会回填待办并移除失效标签，不能发布，越权事件不会写入', () => {

@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { inspectEnvelope, publicKeyFromRaw } from './publish-compat.mjs';
-import { candidates, confirm, discover, eligible, update, versionKey } from './sync-compat.mjs';
-import { applyReview, findProject, requiredFiles, reviewCandidate, trackingPolicy } from './review-candidate.mjs';
+import { candidates, confirm, discover, eligible, packages, update, versionKey } from './sync-compat.mjs';
+import { applyReview, findProject, needsReview, requiredFiles, reviewCandidate, trackingPolicy } from './review-candidate.mjs';
 import { authorize, checkTicket, closeTicket, loadTickets, requireOwner, syncTickets } from './review-issues.mjs';
 import { proposeTracking } from './tracking-pr.mjs';
 
@@ -135,10 +135,13 @@ export function scan(snapshot, config, repos, readEvidence, now = Date.now(), ti
     const latest = repo?.releases.nodes.find(r => !r.isDraft);
     const known = snapshot.projects.some(p => p.repo.toLowerCase() === name.toLowerCase());
     const policy = config.auto.find(p => p.repo === name);
-    let state = known ? '仅观察' : '新项目，人工确认';
+    let state = '仅观察';
     if (!latest || repo.isArchived || repo.isPrivate) state = '无法核实，保留原规则';
     else if (repo.nameWithOwner.toLowerCase() !== name.toLowerCase() || (policy && repo.id !== policy.id)) {
       state = '人工确认仓库变更 ' + repo.nameWithOwner;
+    } else if (!known) {
+      const assets = packages(latest.releaseAssets);
+      if (assets?.length) state = needsReview(false, assets) ? '新项目，人工确认' : '通用规则，跳过';
     } else if (policy) {
       state = '已跟踪';
       for (const release of repo.releases.nodes) {
@@ -198,12 +201,13 @@ export function collectReviews(snapshot, config, repos, changes, readProofs) {
     if (!repo || repo.isArchived || repo.isPrivate || repo.nameWithOwner !== name || /^maa1999\/m9a(-cli)?$/i.test(name)) continue;
     const policy = config.auto.find(p => p.repo === name);
     if (policy && policy.id !== repo.id) continue;
+    const known = snapshot.projects.some(p => p.repo.toLowerCase() === name.toLowerCase());
     for (const release of repo.releases.nodes) {
       const tag = release.tagName;
       if (release.isDraft || !release.tagCommit || !versionKey(tag)
         || (policy && versionKey(tag) <= versionKey(policy.baseline))
         || changes.some(([i, t]) => config.auto[i].repo === name && t === tag)
-        || !release.releaseAssets.nodes.some(a => /win.*\.zip$/i.test(a.name) && a.digest)) continue;
+        || !needsReview(known, packages(release.releaseAssets))) continue;
       pending.push({ repo, release });
     }
   }

@@ -169,11 +169,20 @@ test('允许 BOM 和注释，拒绝项目名中不可见的控制字符', () => 
   assert.equal(reviewCandidate(snapshot, repo, release(name), bom)?.project, 'Demo');
 });
 
-test('明确客户端的别名使用 Rust 规则，不能被审批为其他客户端', () => {
+test('普通项目已有客户端标记时无需新增规则，过期的审批也不能写入', () => {
+  const asset = release('Demo-win-x64-MXU.zip');
+  const previous = reviewCandidate(current, repo, asset, proof);
+  assert.equal(reviewCandidate(snapshot, repo, asset, proof), null);
+  assert.throws(() => applyReview(snapshot, previous, 'MXU', now));
+});
+
+test('已收录项目的明确客户端别名使用 Rust 规则，不能被审批为其他客户端', () => {
   for (const [alias, client] of [['MFA', 'MFAA'], ['MAAPiCLI', 'PiCLI'], ['MFW', 'MFW-CFA'], ['MWU', 'MWU']]) {
-    const candidate = reviewCandidate(snapshot, repo, release('Demo-win-x64-' + alias + '.zip'), proof);
+    const item = release('Demo-win-x64-' + alias + '.zip');
+    assert.equal(reviewCandidate(snapshot, repo, item, proof), null);
+    const candidate = reviewCandidate(current, repo, item, proof);
     assert.deepEqual(candidate.clients, [client]);
-    assert.throws(() => applyReview(snapshot, candidate, 'MXU', now));
+    assert.throws(() => applyReview(current, candidate, 'MXU', now));
   }
 });
 
