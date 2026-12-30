@@ -29,13 +29,18 @@ jobs:
       - run: node --test .github/scripts/*.test.mjs
 
   publish:
-    if: github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && inputs.plan != ''))
+    if: >-
+      github.repository == 'NEANC/MPCUA' && github.ref == 'refs/heads/master' &&
+      ((github.event_name == 'workflow_dispatch' && github.actor_id == '30574631' && github.run_attempt == 1) ||
+       (github.event_name == 'issues' && github.event.sender.id == 30574631 && github.run_attempt == 1 && inputs.plan != '') ||
+       (github.event_name == 'schedule' && inputs.plan != ''))
     concurrency: compat-signing
     runs-on: ubuntu-latest
     timeout-minutes: 6
     environment: compat-signing
     permissions:
       contents: write
+      issues: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -48,6 +53,7 @@ jobs:
         id: source
         env:
           PLAN: ${{ inputs.plan }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --depth=1 --no-tags origin refs/heads/compat
           RULES_HEAD=$(git rev-parse FETCH_HEAD)
@@ -60,9 +66,7 @@ jobs:
           else
             echo 'previous=-' >> "$GITHUB_OUTPUT"
           fi
-          if [[ -n "$PLAN" ]]; then
-            node .github/scripts/compat-ci.mjs prepare
-          fi
+          node .github/scripts/compat-ci.mjs prepare
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
@@ -78,6 +82,7 @@ jobs:
       - name: 一次提交规则源和签名
         env:
           GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ inputs.plan }}
         run: node .github/scripts/compat-ci.mjs publish
       - name: 核对 GitHub Raw 和 jsDelivr
         run: |

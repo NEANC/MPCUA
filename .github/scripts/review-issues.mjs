@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
+import { clients } from './review-candidate.mjs';
 
 const botId = 41898282;
 const ownerId = 30574631;
 const ignore = '忽略本版';
-const clients = ['MFAA', 'MXU', 'PiCLI', 'MWU', 'MFW-CFA'];
-const actions = [ignore, ...clients.flatMap(c => ['本版 · ' + c, '跟踪 · ' + c])];
+const actions = [ignore, '本版 · 按文件名', ...clients.flatMap(c => ['本版 · ' + c, '跟踪 · ' + c])];
 const marker = /^<!-- mpcua-v1 ([\w.-]+\/[\w.-]+) (v[\w.-]+) ([a-f0-9]{64}) -->/;
 
 /** 只在纯文本段显示外部数据，避免提及其他用户或改变 Markdown 结构。 */
@@ -26,7 +26,7 @@ export function ticket(c) {
     ...[c.interface, ...Object.keys(c.files)].map(p => '- [' + display(p) + '](' + url + '/blob/' + c.oid + '/' + p + ')'),
     '', '**仓库所有者可在右侧 Labels 选择一个标签**', '',
     '- ' + c.clients.map(v => '`本版 · ' + v + '`').join('、') + '，只确认此版本。',
-    ...(c.trackable ? ['- 选择对应的 `跟踪 · 客户端名`，发布本版后另建长期策略 PR，合并后生效。'] : []),
+    ...(c.trackable ? ['- ' + c.clients.map(v => '`跟踪 · ' + v + '`').join('、') + '，发布本版后另建长期策略 PR，合并后生效。'] : []),
     '- `忽略本版`，保留当前规则。暂不处理可直接保留待办。',
   ];
   return { title: '[兼容] ' + c.repo + ' ' + c.tag + ' · 确认客户端', body: lines.join('\n') };

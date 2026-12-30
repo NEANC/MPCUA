@@ -1,3 +1,5 @@
+import { asciiLower } from './review-candidate.mjs';
+
 const repo = 'NEANC/MPCUA';
 const path = '.github/sources.json';
 
@@ -5,7 +7,7 @@ const path = '.github/sources.json';
 function updateSources(source, policy) {
   const config = JSON.parse(source);
   const matches = config.auto.filter(p => p.repo.toLowerCase() === policy.repo.toLowerCase()
-    || p.project.toLowerCase() === policy.project.toLowerCase() || p.id === policy.id);
+    || asciiLower(p.project) === asciiLower(policy.project) || p.id === policy.id);
   const [previous] = matches;
   if (matches.length > 1 || (previous && (previous.repo !== policy.repo || previous.id !== policy.id
     || previous.project !== policy.project))) throw new Error('跟踪策略身份冲突');

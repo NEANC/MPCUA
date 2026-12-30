@@ -103,6 +103,12 @@ test('新增项目只追加一条策略', () => {
   assert.deepEqual(state.sources, { watch: ['org/watch'], auto: [other, policy] });
 });
 
+test('策略 PR 按更新器的 ASCII 规则区分非 ASCII 项目名', () => {
+  const state = fixture([{ ...other, project: 'Équipe' }]);
+  const result = tracking.proposeTracking(state.api, { ...policy, project: 'équipe' }, 13, master);
+  assert.equal(result.created, true);
+});
+
 test('同名换仓、仓库身份变化或重复策略在写入前拒绝', () => {
   for (const auto of [
     [{ ...old, repo: 'org/new', project: 'DEMO' }],

@@ -1,6 +1,6 @@
 import { parsePi, revise, versionKey } from './sync-compat.mjs';
 
-const clients = ['MFAA', 'MXU', 'PiCLI', 'MWU', 'MFW-CFA'];
+export const clients = ['MFAA', 'MXU', 'PiCLI', 'MWU', 'MFW-CFA'];
 const aliases = {
   MFAA: ['mfa', 'mfaa', 'mfaavalonia'],
   MXU: ['mxu'],
@@ -12,7 +12,7 @@ export const requiredFiles = ['.github/workflows/install.yml', '.github/workflow
 const oidPattern = /^[0-9a-f]{40}$/;
 
 /** 对齐 Rust 的 ASCII 大小写比较，保留非 ASCII 字母的原始形式。 */
-function asciiLower(value) {
+export function asciiLower(value) {
   return value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 }
 
@@ -64,6 +64,7 @@ function packages({ nodes, totalCount }) {
 /** 同一发行的明确包保留原客户端，未标记包只能占用一个空闲客户端。 */
 function choices(assets) {
   const marked = assets.map(asset => asset.client);
+  if (marked.length > 1 && !marked.includes(null)) return ['按文件名'];
   return marked.includes(null) ? clients.filter(client => !marked.includes(client)) : marked;
 }
 
