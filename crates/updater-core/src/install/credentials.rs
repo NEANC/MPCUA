@@ -181,10 +181,10 @@ fn write_record(name: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// 仅拷贝已封装的密钥或旧版加密记录，随后释放 WinCred 缓冲区。
+/// 只有系统明确报告目标不存在时，才将凭据视为未配置。
 fn read_record(name: &str) -> Result<Option<Vec<u8>>> {
     let mut record = null_mut();
-    // SAFETY: 成功时记录及其数据由系统一次分配，读取完成后仅调用一次 CredFree。
+    // SAFETY: 目标名称在调用期间有效，成功时将返回缓冲区的所有权交给 take_record。
     unsafe {
         if CredReadW(wide(name).as_ptr(), CRED_TYPE_GENERIC, 0, &mut record) == 0 {
             return if GetLastError() == ERROR_NOT_FOUND {
@@ -193,14 +193,25 @@ fn read_record(name: &str) -> Result<Option<Vec<u8>>> {
                 Err(Error::new(11, "无法读取 Windows 凭据管理器"))
             };
         }
-        let data = (*record).CredentialBlob;
-        let size = (*record).CredentialBlobSize;
+        take_record(record).map(Some)
+    }
+}
+
+/// 复制加密记录并释放 WinCred 缓冲区。
+///
+/// # Safety
+/// 非空指针必须来自成功的 CredReadW 调用，且尚未释放，调用后不得再使用。
+unsafe fn take_record(record: *mut CREDENTIALW) -> Result<Vec<u8>> {
+    let invalid = || Error::new(11, "Windows 凭据格式无效");
+    // SAFETY: as_ref 拒绝空指针，记录及其数据在 CredFree 前由同一块系统缓冲区持有。
+    unsafe {
+        let credential = record.as_ref().ok_or_else(invalid)?;
+        let data = credential.CredentialBlob;
+        let size = credential.CredentialBlobSize;
         let result = if data.is_null() || size > CRED_MAX_CREDENTIAL_BLOB_SIZE {
-            Err(Error::new(11, "Windows 凭据格式无效"))
+            Err(invalid())
         } else {
-            Ok(Some(
-                std::slice::from_raw_parts(data, size as usize).to_vec(),
-            ))
+            Ok(std::slice::from_raw_parts(data, size as usize).to_vec())
         };
         CredFree(record.cast());
         result
