@@ -5,6 +5,14 @@ use crate::install::{
 };
 use std::{collections::BTreeMap, fs, os::windows::fs::OpenOptionsExt};
 
+/// WinCred 报告成功却没有返回记录时，不能当作未配置 CDK。
+#[test]
+fn missing_record_after_success_is_an_error() {
+    // SAFETY: 空指针是允许的异常输入，不涉及任何真实凭据。
+    let error = unsafe { take_record(null_mut()) }.unwrap_err();
+    assert_eq!(error.code, 11);
+}
+
 /// 即使断言失败，也只删除这个临时项目对应的模拟凭据。
 struct TestRecord(String);
 
