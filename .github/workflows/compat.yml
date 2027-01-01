@@ -17,6 +17,9 @@ on:
       plan:
         type: string
         required: true
+    secrets:
+      MPCUA_COMPAT_PRIVATE_KEY:
+        required: true
 
 permissions:
   contents: read

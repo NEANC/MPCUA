@@ -64,6 +64,8 @@ jobs:
     uses: ./.github/workflows/compat.yml
     with:
       plan: ${{ needs.scan.outputs.plan }}
+    secrets:
+      MPCUA_COMPAT_PRIVATE_KEY: ${{ secrets.MPCUA_COMPAT_PRIVATE_KEY }}
 
   finish:
     needs: [scan, publish]
