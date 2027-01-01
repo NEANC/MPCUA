@@ -243,7 +243,8 @@ test('扫描只为新标签读取证据，首轮按签名源提议，重跑无�
   assert.equal(again.changed, false);
 });
 
-test('发布提议须绑定分支头和此前签名，拒绝签入尚未发布的手工改动', () => {
+test('发布提议须绑定分支头和此前签名，拒绝签入尚未发布的手工改动', t => {
+  t.mock.method(Date, 'now', () => now);
   const keys = generateKeyPairSync('ed25519');
   const payload = Buffer.from(JSON.stringify(snapshot));
   const envelope = createEnvelope(payload, keys.privateKey, keys.publicKey, null);
@@ -255,7 +256,8 @@ test('发布提议须绑定分支头和此前签名，拒绝签入尚未发布�
   assert.throws(() => prepare(payload, envelope, keys.publicKey, [policy], 'base', { head: 'base', changes: [] }, now), /变更/);
 });
 
-test('签名前从上游复核标签，发布前新出现中间标签时不能照旧授权', () => {
+test('签名前从上游复核标签，发布前新出现中间标签时不能照旧授权', t => {
+  t.mock.method(Date, 'now', () => now);
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const payload = Buffer.from(JSON.stringify(snapshot));
   const envelope = createEnvelope(payload, privateKey, publicKey, null);
