@@ -1,14 +1,24 @@
 {
   "schema": 1,
-  "revision": 2,
+  "revision": 3,
   "expires": "2027-12-31T00:00:00Z",
   "projects": [
     {
       "repo": "melancholyFishAndWater/MaaAshArms",
       "project": "MaaAshArms",
       "mirror": [
-        { "rid": "MaaAshArms", "client": "MFAA", "from": "v1.0.0-beta.105", "to": "v1.0.0-beta.110" },
-        { "rid": "MaaAshArms", "client": "MXU", "from": "v1.0.0-beta.111", "to": "v1.0.0-beta.115" }
+        {
+          "rid": "MaaAshArms",
+          "client": "MFAA",
+          "from": "v1.0.0-beta.105",
+          "to": "v1.0.0-beta.110"
+        },
+        {
+          "rid": "MaaAshArms",
+          "client": "MXU",
+          "from": "v1.0.0-beta.111",
+          "to": "v1.0.0-beta.115"
+        }
       ],
       "assets": [
         {
@@ -44,8 +54,14 @@
       "repo": "MAA1999/M9A",
       "project": "m9a",
       "mirror": [
-        { "rid": "M9A", "client": "MFAA" },
-        { "rid": "M9A-MXU", "client": "MXU" }
+        {
+          "rid": "M9A",
+          "client": "MFAA"
+        },
+        {
+          "rid": "M9A-MXU",
+          "client": "MXU"
+        }
       ],
       "assets": [],
       "deny": []
@@ -55,6 +71,21 @@
       "project": "m9a",
       "mirror": [],
       "assets": [],
+      "deny": []
+    },
+    {
+      "repo": "overflow65537/MAA_Punish",
+      "project": "FOS",
+      "assets": [
+        {
+          "file": "MPA-win-x86_64-{tag}.zip",
+          "rid": "MAA_Punish",
+          "client": "MFW-CFA",
+          "from": "v3.14.24",
+          "to": "v3.14.24"
+        }
+      ],
+      "mirror": [],
       "deny": []
     }
   ]
