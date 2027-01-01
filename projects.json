@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 4,
+  "revision": 5,
   "expires": "2027-12-31T00:00:00Z",
   "projects": [
     {
@@ -101,6 +101,28 @@
         }
       ],
       "mirror": [],
+      "deny": []
+    },
+    {
+      "repo": "miaojiuqing/Maa_bbb",
+      "project": "MAA_bbb",
+      "assets": [
+        {
+          "file": "Maa_bbb-win-x86_64-{tag}.zip",
+          "rid": "Maa_bbb",
+          "client": "MFW-CFA",
+          "from": "v1.13.30",
+          "to": "v1.13.30"
+        }
+      ],
+      "mirror": [
+        {
+          "rid": "Maa_bbb",
+          "client": "MFW-CFA",
+          "from": "v1.13.30",
+          "to": "v1.13.30"
+        }
+      ],
       "deny": []
     }
   ]
