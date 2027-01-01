@@ -365,7 +365,10 @@ function main(mode) {
     }
     const input = publishInput(process.env.GITHUB_REPOSITORY, head, source, signed);
     const data = graphql('mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', { input });
-    console.log('规则发布提交 ' + data.createCommitOnBranch.commit.oid);
+    const commit = data.createCommitOnBranch.commit.oid;
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('未取得规则发布提交');
+    if (output) appendFileSync(output, 'commit=' + commit + '\n');
+    console.log('规则发布提交 ' + commit);
     return;
   }
   if (mode === 'prepare') {

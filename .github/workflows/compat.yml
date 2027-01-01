@@ -93,14 +93,18 @@ jobs:
       - name: 验证发布物
         run: target/debug/examples/verify_compat --signed signed.json
       - name: 一次提交规则源和签名
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ inputs.plan }}
         run: node .github/scripts/compat-ci.mjs publish
       - name: 核对 GitHub Raw 和 jsDelivr
+        env:
+          PUBLISHED_COMMIT: ${{ steps.publish.outputs.commit }}
         run: |
+          # 分支地址可能仍缓存上一版，按本次写入 compat 的提交核对发布物。
           for attempt in 1 2 3; do
-            if curl -fsS --max-time 8 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/compat/v1/rules.json?rev=$RULES_HEAD" -o raw.json && cmp -s signed.json raw.json; then
+            if curl -fsS --max-time 8 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$PUBLISHED_COMMIT/v1/rules.json?attempt=$attempt" -o raw.json && cmp -s signed.json raw.json; then
               break
             fi
             sleep 3
