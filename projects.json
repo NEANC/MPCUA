@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 3,
+  "revision": 4,
   "expires": "2027-12-31T00:00:00Z",
   "projects": [
     {
@@ -83,6 +83,21 @@
           "client": "MFW-CFA",
           "from": "v3.14.24",
           "to": "v3.14.24"
+        }
+      ],
+      "mirror": [],
+      "deny": []
+    },
+    {
+      "repo": "KarylDAZE/Maa-HBR",
+      "project": "Maa-HBR",
+      "assets": [
+        {
+          "file": "Maa-HBR-win-x86_64-{tag}.zip",
+          "rid": "Maa-HBR",
+          "client": "MFAA",
+          "from": "v2.0.1",
+          "to": "v2.0.1"
         }
       ],
       "mirror": [],
