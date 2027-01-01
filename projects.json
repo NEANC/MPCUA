@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 7,
+  "revision": 8,
   "expires": "2027-12-31T00:00:00Z",
   "projects": [
     {
@@ -127,6 +127,13 @@
           "client": "MFW-CFA",
           "from": "v1.13.30",
           "to": "v1.13.30"
+        },
+        {
+          "file": "Maa_bbb-win-x86_64-{tag}.zip",
+          "rid": "Maa_bbb",
+          "client": "MFW-CFA",
+          "from": "v1.13.28",
+          "to": "v1.13.28"
         }
       ],
       "mirror": [
@@ -135,6 +142,12 @@
           "client": "MFW-CFA",
           "from": "v1.13.30",
           "to": "v1.13.30"
+        },
+        {
+          "rid": "Maa_bbb",
+          "client": "MFW-CFA",
+          "from": "v1.13.28",
+          "to": "v1.13.28"
         }
       ],
       "deny": []
