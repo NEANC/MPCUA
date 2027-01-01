@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 5,
+  "revision": 6,
   "expires": "2027-12-31T00:00:00Z",
   "projects": [
     {
@@ -83,6 +83,13 @@
           "client": "MFW-CFA",
           "from": "v3.14.24",
           "to": "v3.14.24"
+        },
+        {
+          "file": "MPA-win-x86_64-{tag}.zip",
+          "rid": "MAA_Punish",
+          "client": "MFW-CFA",
+          "from": "v3.14.23",
+          "to": "v3.14.23"
         }
       ],
       "mirror": [],
