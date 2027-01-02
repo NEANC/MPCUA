@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 8,
+  "revision": 9,
   "expires": "2027-12-31T00:00:00Z",
   "projects": [
     {
@@ -17,7 +17,7 @@
           "rid": "MaaAshArms",
           "client": "MXU",
           "from": "v1.0.0-beta.111",
-          "to": "v1.0.0-beta.115"
+          "to": "v1.0.2"
         }
       ],
       "assets": [
@@ -45,7 +45,7 @@
           "rid": "MaaAshArms",
           "client": "MXU",
           "from": "v1.0.0-beta.111",
-          "to": "v1.0.0-beta.115"
+          "to": "v1.0.2"
         }
       ],
       "deny": []
